@@ -1,10 +1,13 @@
 import gc
 import io
 import os
+import re
+import html
 import time
 import zlib
 import base64
 import hashlib
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import cv2
 from PIL import Image, ImageChops, ImageEnhance, ImageOps, UnidentifiedImageError
@@ -38,7 +41,7 @@ def get_peak_ram_mb() -> float:
         return -1.0
 
 
-app = FastAPI(title="TracaLens API v3.8 (Low-RAM + Software Trace + Copy-Move + Regions)")
+app = FastAPI(title="TracaLens API v3.9 (Low-RAM + Image Forensics + PDF Inspection)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -103,7 +106,7 @@ img_transform = transforms.Compose([
 ])
 
 # ---------------------------------------------------------
-# 2. YARDIMCI ANALİZ FONKSİYONLARI
+# 2. GÖRSEL ANALİZ YARDIMCI FONKSİYONLARI
 # ---------------------------------------------------------
 def resize_keep_aspect(image: Image.Image, max_side: int = 1024) -> Image.Image:
     w, h = image.size
@@ -411,7 +414,6 @@ def detect_copy_move(image: Image.Image) -> tuple[bool, int, list[dict]]:
     if spread1 < 18.0 or spread2 < 18.0:
         return False, len(best_cluster), []
 
-    # Birbirinden farklı 4+ güçlü küme genelde tekrarlayan doku/ızgara/yazı demektir
     distinct_strong = 0
     used_keys: set[tuple[int, int]] = set()
     for key in sorted(buckets.keys(), key=lambda k_: len(buckets[k_]), reverse=True):
@@ -496,7 +498,7 @@ def detect_camera_exif(image: Image.Image) -> tuple[bool, str]:
     camera_param_count = 0
     try:
         sub_ifd = exif.get_ifd(0x8769) or {}
-        for tag in (33434, 33437, 34855, 37386):  # ExposureTime, FNumber, ISO, FocalLength
+        for tag in (33434, 33437, 34855, 37386):
             if tag in sub_ifd:
                 camera_param_count += 1
     except Exception:
@@ -544,6 +546,12 @@ EDITING_SOFTWARE_SIGNATURES: list[tuple[bytes, str, str]] = [
 ]
 
 
+def _match_sig_bytes(token: bytes, haystack: bytes) -> bool:
+    if len(token) <= 6 and token.isalpha():
+        return re.search(rb"(?<![a-z0-9])" + re.escape(token) + rb"(?![a-z0-9])", haystack) is not None
+    return token in haystack
+
+
 def check_editing_software_signature(
     meta_bytes: bytes,
     image: Image.Image,
@@ -556,25 +564,24 @@ def check_editing_software_signature(
         cleaned = [str(v).strip(" \x00") for v in sw_candidates if v]
         if cleaned:
             exif_software_raw = " / ".join(cleaned)[:80]
-            low_sw = exif_software_raw.lower()
+            low_sw = exif_software_raw.lower().encode("utf-8", errors="ignore")
             for sig, label, cat in EDITING_SOFTWARE_SIGNATURES:
-                if sig.decode("ascii") in low_sw:
+                if _match_sig_bytes(sig, low_sw):
                     return True, label, cat, exif_software_raw
-            if "photoshop" in low_sw:
+            if b"photoshop" in low_sw:
                 return True, "Adobe Photoshop", "editor", exif_software_raw
     except Exception:
         pass
 
-    # Sadece gerçek meta veri bloklarında tara (APP13 'Photoshop 3.0' kapsayıcısı hariç)
     for sig, label, cat in EDITING_SOFTWARE_SIGNATURES:
-        if sig in meta_bytes:
+        if _match_sig_bytes(sig, meta_bytes):
             return True, label, cat, exif_software_raw
 
     return False, "", "", exif_software_raw
 
 
-def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image) -> tuple[bool, str]:
-    """Gerçek meta veri blokları ve EXIF içinde yapay zekâ dijital imzalarını tarar."""
+def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) -> tuple[bool, str]:
+    """Gerçek meta veri blokları ve (varsa) EXIF içinde yapay zekâ dijital imzalarını tarar."""
     signatures = {
         b"c2pa": "C2PA Dijital İçerik Kimliği",
         b"synthid": "Google SynthID / Imagen İzleri",
@@ -596,27 +603,28 @@ def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image) -> tuple[
     if b"jumb" in meta_bytes and any(tok in meta_bytes for tok in (b"c2pa", b"c2ma", b"c2cl", b"iptc")):
         return True, "JUMBF/C2PA Meta Verisi"
 
-    exif_keywords = [
-        "google ai", "imagen", "openai", "chatgpt", "midjourney",
-        "dall-e", "firefly", "stable diffusion", "ai generated",
-    ]
-    try:
-        exif = image.getexif()
-        values_to_scan = list(exif.values())
+    if image is not None:
+        exif_keywords = [
+            "google ai", "imagen", "openai", "chatgpt", "midjourney",
+            "dall-e", "firefly", "stable diffusion", "ai generated",
+        ]
         try:
-            sub_ifd = exif.get_ifd(0x8769) or {}
-            values_to_scan.extend(sub_ifd.values())
+            exif = image.getexif()
+            values_to_scan = list(exif.values())
+            try:
+                sub_ifd = exif.get_ifd(0x8769) or {}
+                values_to_scan.extend(sub_ifd.values())
+            except Exception:
+                pass
+
+            for tag_val in values_to_scan:
+                if isinstance(tag_val, (str, bytes)):
+                    low = tag_val.decode("utf-8", errors="ignore").lower() if isinstance(tag_val, bytes) else tag_val.lower()
+                    for kw in exif_keywords:
+                        if kw in low:
+                            return True, f"EXIF ({kw})"
         except Exception:
             pass
-
-        for tag_val in values_to_scan:
-            if isinstance(tag_val, (str, bytes)):
-                low = tag_val.decode("utf-8", errors="ignore").lower() if isinstance(tag_val, bytes) else tag_val.lower()
-                for kw in exif_keywords:
-                    if kw in low:
-                        return True, f"EXIF ({kw})"
-    except Exception:
-        pass
 
     return False, ""
 
@@ -694,7 +702,7 @@ def generate_ela_heatmap_base64(ela_pil: Image.Image, max_side: int = 600) -> st
 
 
 def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -> dict:
-    """512 MB ücretsiz sunucu sınırına uygun, düşük bellek tüketimli analiz hattı."""
+    """512 MB ücretsiz sunucu sınırına uygun, düşük bellek tüketimli görsel analiz hattı."""
     t0 = time.perf_counter()
 
     req_mode = (mode or "auto").strip().lower()
@@ -718,7 +726,6 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         if orientation in (5, 6, 7, 8):
             orig_w, orig_h = orig_h, orig_w
 
-        # Yüksek çözünürlüklü JPEG'leri tam boyutta RAM'e açmadan doğrudan küçülterek decode et
         if orig_img.format == "JPEG":
             orig_img.draft("RGB", (ELA_MAX_SIDE, ELA_MAX_SIDE))
 
@@ -795,7 +802,6 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         is_ai_fake = True
     elif ai_model is not None:
         if detected_mode == "document" and dl_ai_score < 0.50:
-            # Düz beyaz belge arka planları FFT gürültüsünü yapay olarak düşürebilir
             ai_score = dl_ai_score
         elif dl_ai_score < 0.20 and fft_score < 0.90:
             ai_score = (0.75 * dl_ai_score) + (0.25 * fft_score)
@@ -824,7 +830,9 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     if is_ela_fake:
         risk_reasons.append("Bazı bölgelerde çevreyle uyumsuz sıkıştırma farkı (olası montaj) bulundu.")
     if copy_move_detected:
-        risk_reasons.append(f"Görsel içinde kopyalanıp başka yere yapıştırılmış olabilecek benzer bölgeler bulundu ({copy_move_matches} eşleşme).")
+        risk_reasons.append(
+            f"Görsel içinde kopyalanıp başka yere yapıştırılmış olabilecek benzer bölgeler bulundu ({copy_move_matches} eşleşme)."
+        )
     if has_edit_sw:
         if edit_sw_cat == "editor":
             risk_reasons.append(f"Dosya bir tasarım/düzenleme programıyla kaydedilmiş ({edit_sw_name}).")
@@ -903,7 +911,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     peak_ram = get_peak_ram_mb()
 
     print(
-        f"[DEBUG] {filename} | mode={detected_mode} | orig={orig_w}x{orig_h} | "
+        f"[DEBUG IMG] {filename} | mode={detected_mode} | orig={orig_w}x{orig_h} | "
         f"exif_cam={has_camera_exif} ({camera_info or '-'}) | sw={edit_sw_name or '-'} ({edit_sw_cat or '-'}) | "
         f"cm={copy_move_detected} ({copy_move_matches}) | regs={len(suspicious_regions)} | "
         f"social={is_social} | dl_ai={dl_ai_score:.4f} (logit={ai_logit:.2f}) fft={fft_score:.2f} "
@@ -948,25 +956,847 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
 
 # ---------------------------------------------------------
-# 3. API ENDPOINT'LERİ
+# 3. PDF İÇ YAPI VE BELGE SAHTECİLİĞİ ANALİZİ (SAF PYTHON)
+# ---------------------------------------------------------
+PDF_SOFTWARE_SIGNATURES: list[tuple[str, str, str]] = [
+    # Önce okuyucular ve özel varyantlar (yanlış alarm önlemek için)
+    ("adobe acrobat reader", "Adobe Acrobat Reader", "pdf_reader"),
+    ("acrobat reader", "Adobe Acrobat Reader", "pdf_reader"),
+    ("foxit pdf reader", "Foxit PDF Reader", "pdf_reader"),
+    ("foxit reader", "Foxit Reader", "pdf_reader"),
+    ("adobe photoshop lightroom", "Adobe Lightroom", "color"),
+    ("lightroom", "Adobe Lightroom", "color"),
+    # Tasarım ve görsel düzenleme yazılımları (dekont/fatura/resmî belgede yüksek risk)
+    ("canva", "Canva", "design_editor"),
+    ("adobe photoshop", "Adobe Photoshop", "design_editor"),
+    ("photoshop", "Adobe Photoshop", "design_editor"),
+    ("adobe illustrator", "Adobe Illustrator", "design_editor"),
+    ("adobe indesign", "Adobe InDesign", "design_editor"),
+    ("photopea", "Photopea", "design_editor"),
+    ("picsart", "PicsArt", "design_editor"),
+    ("gimp", "GIMP", "design_editor"),
+    ("inkscape", "Inkscape", "design_editor"),
+    ("coreldraw", "CorelDRAW", "design_editor"),
+    ("figma", "Figma", "design_editor"),
+    ("affinity", "Affinity", "design_editor"),
+    ("pixlr", "Pixlr", "design_editor"),
+    ("fotor", "Fotor", "design_editor"),
+    # PDF düzenleme / birleştirme / değiştirme araçları
+    ("ilovepdf", "iLovePDF", "pdf_editor"),
+    ("sejda", "Sejda PDF", "pdf_editor"),
+    ("smallpdf", "Smallpdf", "pdf_editor"),
+    ("pdfescape", "PDFescape", "pdf_editor"),
+    ("pdffiller", "pdfFiller", "pdf_editor"),
+    ("sodapdf", "Soda PDF", "pdf_editor"),
+    ("soda pdf", "Soda PDF", "pdf_editor"),
+    ("pdf24", "PDF24", "pdf_editor"),
+    ("pdfgear", "PDFgear", "pdf_editor"),
+    ("updf", "UPDF", "pdf_editor"),
+    ("pdf-xchange", "PDF-XChange", "pdf_editor"),
+    ("foxit pdf editor", "Foxit PDF Editor", "pdf_editor"),
+    ("foxit phantom", "Foxit PhantomPDF", "pdf_editor"),
+    ("nitro", "Nitro PDF", "pdf_editor"),
+    ("pdfelement", "PDFelement", "pdf_editor"),
+    ("wondershare", "Wondershare PDFelement", "pdf_editor"),
+    ("pdfsam", "PDFsam", "pdf_editor"),
+    ("adobe acrobat", "Adobe Acrobat", "pdf_editor"),
+    # Ofis yazılımları (sözleşme/CV için normal, resmî banka dekontunda dikkat)
+    ("microsoft word", "Microsoft Word", "office"),
+    ("microsoft excel", "Microsoft Excel", "office"),
+    ("microsoft® word", "Microsoft Word", "office"),
+    ("microsoft® excel", "Microsoft Excel", "office"),
+    ("libreoffice", "LibreOffice", "office"),
+    ("openoffice", "OpenOffice", "office"),
+    ("wps writer", "WPS Office", "office"),
+    ("google docs", "Google Docs", "office"),
+    ("apple pages", "Apple Pages", "office"),
+    # Tarayıcı / işletim sistemi PDF yazdırma (orijinal imza/geçmiş silinebilir)
+    ("microsoft: print to pdf", "Microsoft Print to PDF", "print_or_browser"),
+    ("print to pdf", "Print to PDF", "print_or_browser"),
+    ("quartz pdfcontext", "Apple PDFContext", "print_or_browser"),
+    ("skia/pdf", "Skia/PDF (Tarayıcı)", "print_or_browser"),
+]
+
+
+def _classify_pdf_software(text: str) -> tuple[str, str]:
+    low = (text or "").lower()
+    if not low:
+        return "", ""
+    for sig, label, cat in PDF_SOFTWARE_SIGNATURES:
+        if len(sig) <= 6 and sig.isalpha():
+            if re.search(r"(?<![a-z0-9])" + re.escape(sig) + r"(?![a-z0-9])", low):
+                return label, cat
+        elif sig in low:
+            return label, cat
+    return "", ""
+
+
+def _parse_pdf_literal(data: bytes, open_idx: int, max_len: int = 4096) -> bytes:
+    n = len(data)
+    i = open_idx + 1
+    depth = 1
+    out = bytearray()
+    while i < n and depth > 0 and len(out) < max_len:
+        b = data[i]
+        if b == 0x5C:  # '\'
+            i += 1
+            if i >= n:
+                break
+            nb = data[i]
+            if nb == ord("n"):
+                out.append(0x0A)
+            elif nb == ord("r"):
+                out.append(0x0D)
+            elif nb == ord("t"):
+                out.append(0x09)
+            elif nb == ord("b"):
+                out.append(0x08)
+            elif nb == ord("f"):
+                out.append(0x0C)
+            elif nb in (0x0A, 0x0D):
+                if nb == 0x0D and i + 1 < n and data[i + 1] == 0x0A:
+                    i += 1
+            elif 0x30 <= nb <= 0x37:
+                oct_digits = bytes([nb])
+                j = i + 1
+                while j < n and len(oct_digits) < 3 and 0x30 <= data[j] <= 0x37:
+                    oct_digits += bytes([data[j]])
+                    j += 1
+                out.append(int(oct_digits, 8) & 0xFF)
+                i = j - 1
+            else:
+                out.append(nb)
+            i += 1
+        elif b == 0x28:  # '('
+            depth += 1
+            out.append(b)
+            i += 1
+        elif b == 0x29:  # ')'
+            depth -= 1
+            if depth > 0:
+                out.append(b)
+            i += 1
+        else:
+            out.append(b)
+            i += 1
+    return bytes(out)
+
+
+def _parse_pdf_hex(data: bytes, open_idx: int, max_len: int = 8192) -> bytes:
+    end_idx = data.find(b">", open_idx + 1, min(len(data), open_idx + 1 + max_len))
+    if end_idx == -1:
+        return b""
+    hex_clean = re.sub(rb"\s+", b"", data[open_idx + 1 : end_idx])
+    if len(hex_clean) % 2 == 1:
+        hex_clean += b"0"
+    try:
+        return bytes.fromhex(hex_clean.decode("ascii"))
+    except Exception:
+        return b""
+
+
+def _decode_pdf_bytes_to_str(raw: bytes) -> str:
+    if not raw:
+        return ""
+    if raw.startswith(b"\xfe\xff"):
+        text = raw[2:].decode("utf-16-be", errors="ignore")
+    elif raw.startswith(b"\xff\xfe"):
+        text = raw[2:].decode("utf-16-le", errors="ignore")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1", errors="ignore")
+    text = text.replace("\x00", "").strip()
+    return re.sub(r"\s+", " ", text)[:240]
+
+
+def _extract_pdf_key_values(
+    sources: list[bytes],
+    obj_offsets: dict[bytes, list[int]],
+    raw_bytes: bytes,
+    key: bytes,
+) -> list[str]:
+    pattern = re.compile(rb"/" + re.escape(key) + rb"(?![A-Za-z0-9])")
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str):
+        if val and val not in seen:
+            seen.add(val)
+            found.append(val)
+
+    for src in sources:
+        n = len(src)
+        for m in pattern.finditer(src):
+            j = m.end()
+            while j < n and src[j] in (0x20, 0x09, 0x0D, 0x0A):
+                j += 1
+            if j >= n:
+                continue
+            if src[j] == 0x28:  # '('
+                _add(_decode_pdf_bytes_to_str(_parse_pdf_literal(src, j)))
+            elif src[j] == 0x3C and (j + 1 >= n or src[j + 1] != 0x3C):  # '<' (not '<<')
+                _add(_decode_pdf_bytes_to_str(_parse_pdf_hex(src, j)))
+            else:
+                ref_m = re.match(rb"(\d+)\s+\d+\s+R\b", src[j : j + 24])
+                if ref_m:
+                    obj_num = ref_m.group(1)
+                    for off in obj_offsets.get(obj_num, [])[:3]:
+                        k = off
+                        rn = len(raw_bytes)
+                        while k < rn and raw_bytes[k] in (0x20, 0x09, 0x0D, 0x0A):
+                            k += 1
+                        if k < rn and raw_bytes[k] == 0x28:
+                            _add(_decode_pdf_bytes_to_str(_parse_pdf_literal(raw_bytes, k)))
+                        elif k < rn and raw_bytes[k] == 0x3C and (k + 1 >= rn or raw_bytes[k + 1] != 0x3C):
+                            _add(_decode_pdf_bytes_to_str(_parse_pdf_hex(raw_bytes, k)))
+    return found
+
+
+def _extract_xmp_values(xmp_text: str, tag: str) -> list[str]:
+    vals: list[str] = []
+    seen: set[str] = set()
+    elem_pat = re.compile(
+        r"<" + re.escape(tag) + r"(?:\s[^>]*)?>(.*?)</" + re.escape(tag) + r">",
+        re.IGNORECASE | re.DOTALL,
+    )
+    attr_pat = re.compile(
+        r"(?<![A-Za-z0-9_:])" + re.escape(tag) + r'\s*=\s*"([^"]{1,240})"',
+        re.IGNORECASE,
+    )
+    for pat in (elem_pat, attr_pat):
+        for m in pat.finditer(xmp_text):
+            cleaned = re.sub(r"<[^>]+>", " ", m.group(1))
+            cleaned = re.sub(r"\s+", " ", html.unescape(cleaned)).strip()[:240]
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                vals.append(cleaned)
+    return vals
+
+
+def _parse_pdf_date(date_str: str):
+    if not date_str:
+        return None
+    s = date_str.strip()
+    m = re.match(
+        r"^(?:D:)?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?\s*([Zz+\-])?(?:(\d{2})'?(\d{2})?'?)?",
+        s,
+    )
+    if not m:
+        # ISO 8601 (XMP)
+        iso = s.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso)
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt
+        except Exception:
+            return None
+
+    year = int(m.group(1))
+    month = int(m.group(2) or 1)
+    day = int(m.group(3) or 1)
+    hour = int(m.group(4) or 0)
+    minute = int(m.group(5) or 0)
+    second = int(m.group(6) or 0)
+    if not (1970 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    try:
+        dt = datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        return None
+
+    sign = m.group(7)
+    if sign in ("Z", "z"):
+        return dt.replace(tzinfo=timezone.utc)
+    if sign in ("+", "-"):
+        tz_h = int(m.group(8) or 0)
+        tz_m = int(m.group(9) or 0)
+        if tz_h <= 14 and tz_m <= 59:
+            offset = timedelta(hours=tz_h, minutes=tz_m)
+            if sign == "-":
+                offset = -offset
+            return dt.replace(tzinfo=timezone(offset)).astimezone(timezone.utc)
+    return dt
+
+
+def _format_dt_tr(dt) -> str:
+    if dt is None:
+        return ""
+    if dt.tzinfo is not None:
+        dt_tr = dt.astimezone(timezone(timedelta(hours=3)))
+        return dt_tr.strftime("%d.%m.%Y %H:%M") + " (TSİ)"
+    return dt.strftime("%d.%m.%Y %H:%M")
+
+
+def _decompress_pdf_streams(
+    raw_bytes: bytes,
+    max_streams: int = 45,
+    max_per_stream: int = 200_000,
+    max_total: int = 3_000_000,
+) -> list[bytes]:
+    outputs: list[bytes] = []
+    total = 0
+    pos = 0
+    n = len(raw_bytes)
+    checked = 0
+    while pos < n and checked < max_streams and total < max_total:
+        s_idx = raw_bytes.find(b"stream", pos)
+        if s_idx == -1:
+            break
+        header = raw_bytes[max(0, s_idx - 320) : s_idx]
+        last_end = header.rfind(b"endobj")
+        if last_end != -1:
+            header = header[last_end:]
+        if b"FlateDecode" not in header and b"/ObjStm" not in header and b"/Metadata" not in header:
+            pos = s_idx + 6
+            continue
+        if b"/Subtype /Image" in header or b"/Subtype/Image" in header or b"/DCTDecode" in header:
+            pos = s_idx + 6
+            continue
+        after = s_idx + 6
+        if after < n and raw_bytes[after : after + 2] == b"\r\n":
+            data_start = after + 2
+        elif after < n and raw_bytes[after : after + 1] in (b"\n", b"\r"):
+            data_start = after + 1
+        else:
+            pos = after
+            continue
+        e_idx = raw_bytes.find(b"endstream", data_start)
+        if e_idx == -1:
+            break
+        chunk = raw_bytes[data_start:e_idx].strip(b"\r\n")
+        pos = e_idx + 9
+        if not chunk or len(chunk) > 600_000:
+            continue
+        checked += 1
+        try:
+            dobj = zlib.decompressobj()
+            dec = dobj.decompress(chunk, max_per_stream)
+            if dec:
+                outputs.append(dec)
+                total += len(dec)
+        except Exception:
+            continue
+    return outputs
+
+
+def _extract_embedded_jpegs(raw_bytes: bytes, max_count: int = 5) -> list[bytes]:
+    jpegs: list[bytes] = []
+    pos = 0
+    n = len(raw_bytes)
+    while pos < n and len(jpegs) < max_count:
+        s_idx = raw_bytes.find(b"stream", pos)
+        if s_idx == -1:
+            break
+        after = s_idx + 6
+        if after < n and raw_bytes[after : after + 2] == b"\r\n":
+            data_start = after + 2
+        elif after < n and raw_bytes[after : after + 1] in (b"\n", b"\r"):
+            data_start = after + 1
+        else:
+            pos = after
+            continue
+
+        if raw_bytes[data_start : data_start + 2] == b"\xff\xd8":
+            e_idx = raw_bytes.find(b"endstream", data_start)
+            if e_idx == -1:
+                break
+            candidate = raw_bytes[data_start:e_idx].rstrip(b"\r\n")
+            if 8_000 <= len(candidate) <= 8_000_000 and b"\xff\xd9" in candidate[-16:]:
+                jpegs.append(candidate)
+            pos = e_idx + 9
+        else:
+            pos = data_start
+    return jpegs
+
+
+def _norm_tool_family(text: str) -> str:
+    low = (text or "").lower()
+    low = re.sub(r"[^a-z0-9]+", " ", low).strip()
+    parts = [p for p in low.split() if not p.isdigit()]
+    return " ".join(parts[:3])
+
+
+def _is_valid_pdf_bytes(raw_bytes: bytes) -> bool:
+    return b"%PDF-" in raw_bytes[:1024]
+
+
+def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "document") -> dict:
+    """Saf Python ile düşük RAM'li PDF dekont/fatura/sözleşme iç yapı ve sahtecilik ön incelemesi."""
+    t0 = time.perf_counter()
+    sha256_hash = hashlib.sha256(raw_bytes).hexdigest()
+
+    if not _is_valid_pdf_bytes(raw_bytes):
+        raise ValueError("Geçersiz PDF dosya başlığı.")
+
+    hdr_m = re.search(rb"%PDF-(\d+\.\d+)", raw_bytes[:1024])
+    pdf_version = hdr_m.group(1).decode("ascii") if hdr_m else "bilinmiyor"
+
+    is_linearized = bool(re.search(rb"/Linearized\s+\d", raw_bytes[:4096]))
+    is_encrypted = bool(re.search(rb"/Encrypt(?:\s+\d+\s+\d+\s+R|\s*<<)", raw_bytes))
+
+    # Revizyon (sonradan eklenen katman) sayısı
+    eof_count = len(re.findall(rb"(?:^|[\r\n])%%EOF(?:\s|$)", raw_bytes))
+    startxref_count = len(re.findall(rb"(?:^|[\r\n])startxref\s+\d+", raw_bytes))
+    if eof_count > 0 and startxref_count > 0:
+        raw_revisions = min(eof_count, startxref_count)
+    else:
+        raw_revisions = max(1, eof_count, startxref_count)
+    logical_revisions = max(1, raw_revisions - 1) if (is_linearized and raw_revisions >= 2) else raw_revisions
+
+    # Dolaylı nesne indeksleri (en güncel / önceki değerleri çözebilmek için)
+    obj_offsets: dict[bytes, list[int]] = {}
+    for m in re.finditer(rb"(?:^|[\r\n])\s*(\d+)\s+\d+\s+obj\b", raw_bytes):
+        obj_num = m.group(1)
+        if len(obj_offsets.get(obj_num, [])) < 3:
+            obj_offsets.setdefault(obj_num, []).append(m.end())
+
+    dec_streams = [] if is_encrypted else _decompress_pdf_streams(raw_bytes)
+    sources = [raw_bytes] + dec_streams
+
+    # Sayfa sayısı
+    page_counts = []
+    for src in sources:
+        for m in re.finditer(rb"/Type\s*/Pages(?![A-Za-z])[^<]{0,250}?/Count\s+(\d+)", src):
+            c = int(m.group(1))
+            if 1 <= c <= 5000:
+                page_counts.append(c)
+        for m in re.finditer(rb"/Count\s+(\d+)[^<]{0,250}?/Type\s*/Pages(?![A-Za-z])", src):
+            c = int(m.group(1))
+            if 1 <= c <= 5000:
+                page_counts.append(c)
+    if page_counts:
+        page_count = max(page_counts)
+    else:
+        page_hits = sum(len(re.findall(rb"/Type\s*/Page(?![sA-Za-z])", src)) for src in sources)
+        page_count = max(1, page_hits)
+
+    # Info sözlüğü verileri (tüm revizyonlardan toplanır)
+    all_creators = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Creator")
+    all_producers = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Producer")
+    all_authors = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Author")
+    all_titles = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Title")
+    all_create_dates = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"CreationDate")
+    all_mod_dates = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"ModDate")
+
+    # XMP metadata taraması
+    xmp_blocks: list[str] = []
+    for src in sources:
+        for xm in re.finditer(rb"<x:xmpmeta\b.*?</x:xmpmeta>", src, re.IGNORECASE | re.DOTALL):
+            if len(xm.group(0)) <= 200_000:
+                xmp_blocks.append(xm.group(0).decode("utf-8", errors="ignore"))
+    xmp_combined = "\n".join(xmp_blocks)
+
+    xmp_creators = _extract_xmp_values(xmp_combined, "xmp:CreatorTool")
+    xmp_producers = _extract_xmp_values(xmp_combined, "pdf:Producer")
+    xmp_create_dates = _extract_xmp_values(xmp_combined, "xmp:CreateDate")
+    xmp_mod_dates = _extract_xmp_values(xmp_combined, "xmp:ModifyDate")
+    xmp_history_tools = _extract_xmp_values(xmp_combined, "stEvt:softwareAgent")
+
+    creator = all_creators[-1] if all_creators else (xmp_creators[-1] if xmp_creators else "")
+    producer = all_producers[-1] if all_producers else (xmp_producers[-1] if xmp_producers else "")
+    author = all_authors[-1] if all_authors else ""
+    title = all_titles[-1] if all_titles else ""
+    xmp_creator_tool = xmp_creators[-1] if xmp_creators else ""
+    xmp_producer = xmp_producers[-1] if xmp_producers else ""
+
+    # Tarihler (ilk oluşturma vs son değiştirme)
+    create_raw = all_create_dates[0] if all_create_dates else (xmp_create_dates[0] if xmp_create_dates else "")
+    mod_raw = all_mod_dates[-1] if all_mod_dates else (xmp_mod_dates[-1] if xmp_mod_dates else "")
+    create_dt = _parse_pdf_date(create_raw)
+    mod_dt = _parse_pdf_date(mod_raw)
+
+    date_anomaly = False
+    date_modified_later = False
+    date_diff_minutes = 0
+    if create_dt is not None and mod_dt is not None:
+        c_cmp = create_dt.replace(tzinfo=None) if (create_dt.tzinfo is None or mod_dt.tzinfo is None) else create_dt
+        m_cmp = mod_dt.replace(tzinfo=None) if (create_dt.tzinfo is None or mod_dt.tzinfo is None) else mod_dt
+        diff_sec = (m_cmp - c_cmp).total_seconds()
+        date_diff_minutes = int(round(diff_sec / 60.0))
+        if diff_sec < -600:
+            date_anomaly = True
+        elif diff_sec > 600:
+            date_modified_later = True
+
+    now_utc = datetime.now(timezone.utc)
+    for dt_val in (create_dt, mod_dt):
+        if dt_val is not None:
+            cmp_val = dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val
+            if cmp_val > now_utc + timedelta(days=1):
+                date_anomaly = True
+
+    # Dijital imza kontrolü (ByteRange bütünlüğü)
+    sig_hits = sum(len(re.findall(rb"/Type\s*/Sig(?![A-Za-z])", src)) for src in sources)
+    subfilter_hits = sum(
+        len(re.findall(rb"/SubFilter\s*/(?:adbe\.pkcs7\.|ETSI\.CAdES\.|ETSI\.RFC3161|adbe\.x509\.)", src))
+        for src in sources
+    )
+    byte_ranges = [
+        (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        for m in re.finditer(rb"/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]", raw_bytes)
+    ]
+    signature_count = max(sig_hits, subfilter_hits, len(byte_ranges))
+    has_digital_signature = signature_count > 0
+
+    sig_covers_whole_file = None
+    bytes_after_signature = 0
+    if byte_ranges:
+        max_end = max(b1 + l1 for _, _, b1, l1 in byte_ranges)
+        trimmed_len = len(raw_bytes.rstrip(b"\r\n \t"))
+        if max_end > len(raw_bytes):
+            sig_covers_whole_file = False
+            bytes_after_signature = max_end - len(raw_bytes)
+        elif max_end >= trimmed_len:
+            sig_covers_whole_file = True
+        else:
+            bytes_after_signature = trimmed_len - max_end
+            sig_covers_whole_file = bytes_after_signature <= 64
+
+    signer_names = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Name")[:3] if has_digital_signature else []
+    unexplained_revisions = max(0, logical_revisions - 1 - signature_count)
+
+    # Riskli aktif öğeler ve açıklama/kutu eklemeleri
+    has_javascript = any(re.search(rb"/(?:JavaScript|JS)(?![A-Za-z])", src) for src in sources)
+    has_embedded_files = any(re.search(rb"/EmbeddedFile(?![A-Za-z])", src) for src in sources)
+    annot_types_found: set[str] = set()
+    for src in sources:
+        for atype in (b"FreeText", b"Square", b"Circle", b"Redact", b"Stamp", b"Text", b"Highlight"):
+            if re.search(rb"/Subtype\s*/" + atype + rb"(?![A-Za-z])", src):
+                annot_types_found.add(atype.decode("ascii"))
+    has_annotations = bool(annot_types_found)
+
+    # Görüntü vs metin kontrolü
+    image_count = len(re.findall(rb"/Subtype\s*/Image(?![A-Za-z])", raw_bytes))
+    has_fonts = any(re.search(rb"/(?:Font|BaseFont)(?![A-Za-z])", src) for src in sources)
+    has_text_blocks = any(re.search(rb"(?:^|[\r\n])BT(?:[\r\n\s]|$)", src) for src in dec_streams)
+    has_selectable_text = has_fonts or has_text_blocks
+    is_image_only_pdf = (not is_encrypted) and (image_count >= 1) and (not has_selectable_text)
+
+    # Yazılım sınıflandırması & üretici uyuşmazlığı
+    software_findings: list[dict] = []
+    seen_sw: set[tuple[str, str]] = set()
+
+    def _record_sw(val: str, source_label: str):
+        label, cat = _classify_pdf_software(val)
+        if label and (label, source_label) not in seen_sw:
+            seen_sw.add((label, source_label))
+            software_findings.append({"name": label, "category": cat, "source": source_label, "raw": val})
+
+    for val in all_creators:
+        _record_sw(val, "PDF Oluşturucu (Creator)")
+    for val in all_producers:
+        _record_sw(val, "PDF Üretici (Producer)")
+    for val in xmp_creators:
+        _record_sw(val, "XMP Oluşturucu")
+    for val in xmp_producers:
+        _record_sw(val, "XMP Üretici")
+    for val in xmp_history_tools:
+        _record_sw(val, "Düzenleme Geçmişi (XMP)")
+
+    producer_families = {
+        _norm_tool_family(p) for p in (all_producers + xmp_producers) if _norm_tool_family(p)
+    }
+    has_producer_mismatch = len(producer_families) >= 2
+
+    # Yapay zekâ meta veri taraması (PDF + XMP + gömülü JPEG'ler)
+    pdf_meta_bytes = "\n".join(all_creators + all_producers + xmp_creators + xmp_producers + xmp_history_tools + [xmp_combined[:60_000]]).lower().encode("utf-8", errors="ignore")
+    has_ai_meta, meta_reason = check_ai_metadata_signature(pdf_meta_bytes, None)
+
+    # Gömülü JPEG'leri tara (taranmış / düzenlenip PDF'e sarılmış sahte dekontlar için)
+    embedded_jpegs = [] if is_encrypted else _extract_embedded_jpegs(raw_bytes, max_count=5)
+    embedded_jpeg_software: list[str] = []
+    embedded_img_result = None
+    largest_jpeg = max(embedded_jpegs, key=len) if embedded_jpegs else None
+
+    for idx, jbytes in enumerate(embedded_jpegs):
+        jmeta = extract_metadata_bytes(jbytes)
+        if not has_ai_meta:
+            ai_hit, ai_lbl = check_ai_metadata_signature(jmeta, None)
+            if ai_hit:
+                has_ai_meta, meta_reason = True, f"Gömülü görsel: {ai_lbl}"
+        for sig, label, cat in EDITING_SOFTWARE_SIGNATURES:
+            if _match_sig_bytes(sig, jmeta):
+                mapped_cat = "design_editor" if cat == "editor" else ("pdf_editor" if cat == "retouch" else cat)
+                if label not in embedded_jpeg_software:
+                    embedded_jpeg_software.append(label)
+                if (label, "Gömülü Görsel") not in seen_sw:
+                    seen_sw.add((label, "Gömülü Görsel"))
+                    software_findings.append({
+                        "name": label,
+                        "category": mapped_cat,
+                        "source": f"Gömülü Görsel #{idx + 1}",
+                        "raw": label,
+                    })
+                break
+
+    del dec_streams
+
+    # PDF yalnızca görselden oluşuyorsa (ekran görüntüsü/tarama PDF), en büyük JPEG üzerinde görsel analiz çalıştır
+    if is_image_only_pdf and largest_jpeg is not None:
+        try:
+            with Image.open(io.BytesIO(largest_jpeg)) as test_img:
+                tw, th = test_img.size
+            if max(tw, th) >= 200:
+                embedded_img_result = run_analysis_pipeline(
+                    largest_jpeg, f"{filename}_sayfa1.jpg", mode="document"
+                )
+        except Exception as exc:
+            print(f"[DEBUG PDF] Gömülü JPEG görsel analizi atlandı: {exc}")
+
+    # Risk puanlama ve anlaşılır gerekçeler
+    risk_points = 0
+    risk_reasons: list[str] = []
+    positive_signals: list[str] = []
+    info_notes: list[str] = []
+
+    design_tools = sorted({f["name"] for f in software_findings if f["category"] == "design_editor"})
+    pdf_editor_tools = sorted({f["name"] for f in software_findings if f["category"] == "pdf_editor"})
+    office_tools = sorted({f["name"] for f in software_findings if f["category"] == "office"})
+    print_tools = sorted({f["name"] for f in software_findings if f["category"] == "print_or_browser"})
+
+    if has_ai_meta:
+        risk_points += 3
+        risk_reasons.append(f"Dosya bilgilerinde yapay zekâ üretim izi bulundu ({meta_reason}).")
+    if design_tools:
+        risk_points += 3
+        risk_reasons.append(
+            f"Belge bir tasarım veya fotoğraf düzenleme programıyla işlenmiş ({', '.join(design_tools)})."
+        )
+    if pdf_editor_tools:
+        strong_editors = {
+            "iLovePDF", "Sejda PDF", "Smallpdf", "PDFescape", "pdfFiller",
+            "Soda PDF", "PDF24", "PDFgear", "UPDF", "PDF-XChange",
+            "Foxit PDF Editor", "Foxit PhantomPDF", "Nitro PDF",
+            "PDFelement", "Wondershare PDFelement",
+        }
+        if any(t in strong_editors for t in pdf_editor_tools):
+            risk_points += 2
+        else:
+            risk_points += 1
+        risk_reasons.append(
+            f"Belge bir PDF düzenleme/çevirme aracından geçirilmiş ({', '.join(pdf_editor_tools)})."
+        )
+    if has_digital_signature and sig_covers_whole_file is False:
+        risk_points += 3
+        risk_reasons.append(
+            "Belgedeki dijital imza sonrasında dosyaya sonradan ek veri yazılmış görünüyor."
+        )
+    if has_producer_mismatch:
+        risk_points += 2
+        risk_reasons.append(
+            "Belge ilk oluşturulduğundan farklı bir PDF yazılımıyla yeniden kaydedilmiş görünüyor."
+        )
+    if date_anomaly:
+        risk_points += 2
+        risk_reasons.append(
+            "Belgenin oluşturulma ve değiştirilme tarihleri arasında tutarsızlık var."
+        )
+    elif date_modified_later:
+        risk_points += 1
+        risk_reasons.append(
+            "Belge ilk oluşturulduktan sonra tekrar kaydedilmiş/değiştirilmiş."
+        )
+    if unexplained_revisions >= 2:
+        risk_points += 2
+        risk_reasons.append(
+            f"Belge oluşturulduktan sonra birden fazla kez güncellenmiş ({logical_revisions} kayıt katmanı)."
+        )
+    elif unexplained_revisions == 1:
+        risk_points += 1
+        risk_reasons.append(
+            f"Belgede ilk kayıttan sonra ek bir düzenleme/güncelleme katmanı bulundu ({logical_revisions} katman)."
+        )
+    if has_javascript:
+        risk_points += 2
+        risk_reasons.append("Dosya içinde etkin betik (JavaScript) bulundu; güvenlik açısından riskli olabilir.")
+    if annot_types_found & {"FreeText", "Redact", "Square", "Stamp"}:
+        risk_points += 1
+        risk_reasons.append(
+            "Dosyada sonradan eklenmiş metin kutusu, şekil veya kapatma (sansür/damga) katmanı bulundu."
+        )
+    if is_image_only_pdf:
+        risk_points += 1
+        risk_reasons.append(
+            "Belge seçilebilir metin içermiyor; tamamen resim (tarama veya ekran görüntüsü) olarak kaydedilmiş."
+        )
+
+    # Olumlu ve bilgilendirici notlar
+    if has_digital_signature and sig_covers_whole_file is True:
+        positive_signals.append(
+            "Belgede dosyanın tamamını kapsayan bir dijital imza alanı bulundu (sertifika doğrulaması uygulama içinde yapılmaz; Adobe Acrobat veya resmî kurum doğrulamasını kullanın)."
+        )
+    if not design_tools and not pdf_editor_tools and not has_producer_mismatch and unexplained_revisions == 0 and not date_anomaly and (creator or producer):
+        positive_signals.append(
+            "Belge tek bir kayıt katmanına sahip ve bilinen bir tasarım/PDF değiştirme aracı izi görülmedi."
+        )
+    if office_tools:
+        info_notes.append(
+            f"Ofis yazılımı ile oluşturulmuş ({', '.join(office_tools)}). Sözleşme veya CV için normaldir; ancak resmî banka dekontu veya e-fatura için dikkatli olun."
+        )
+    if print_tools:
+        info_notes.append(
+            f"Tarayıcı veya sistem üzerinden 'PDF olarak yazdır' yöntemiyle oluşturulmuş ({', '.join(print_tools)}). Bu işlem orijinal dijital imzayı ve geçmiş kayıtları silebilir."
+        )
+    if is_encrypted:
+        info_notes.append("Dosya şifreli veya kısıtlı olduğu için içindeki tüm katmanlar okunamadı.")
+    if has_embedded_files:
+        info_notes.append("PDF içinde gömülü ek dosya bulunuyor.")
+    if is_linearized:
+        info_notes.append("Belge hızlı web görüntüleme (Linearized) biçiminde kaydedilmiş; bu tek başına müdahale göstergesi değildir.")
+
+    # Gömülü görsel analizinden gelen riskleri birleştir
+    if embedded_img_result is not None:
+        if embedded_img_result.get("is_manipulated"):
+            risk_points += 2
+            for rr in embedded_img_result.get("risk_reasons", []):
+                if rr not in risk_reasons:
+                    risk_reasons.append(f"Gömülü sayfa görseli: {rr}")
+        elif embedded_img_result.get("risk_level") == "medium":
+            risk_points += 1
+
+    if risk_points >= 3:
+        risk_level = "high"
+        is_manipulated = True
+        confidence = min(0.95, 0.74 + (risk_points * 0.04))
+    elif risk_points >= 1:
+        risk_level = "medium"
+        is_manipulated = False
+        confidence = 0.68
+    else:
+        risk_level = "low"
+        is_manipulated = False
+        confidence = 0.62 if is_encrypted else (0.82 if (creator or producer or has_digital_signature) else 0.70)
+
+    primary_sw_name = (
+        design_tools[0]
+        if design_tools
+        else (pdf_editor_tools[0] if pdf_editor_tools else (office_tools[0] if office_tools else ""))
+    )
+    primary_sw_cat = (
+        "editor"
+        if (design_tools or pdf_editor_tools)
+        else ("office" if office_tools else "")
+    )
+
+    summary_parts = [f"PDF belgesi ({page_count} sayfa, PDF {pdf_version}) iç yapı incelemesinden geçti."]
+    if producer or creator:
+        summary_parts.append(f"Kayıtlı yazılım bilgisi: {producer or creator}.")
+    if logical_revisions > 1:
+        summary_parts.append(f"Kayıt katmanı sayısı: {logical_revisions}.")
+    if risk_reasons:
+        summary_parts.append("Dikkat çeken bulgular: " + " ".join(risk_reasons))
+    else:
+        summary_parts.append("Belirgin bir düzenleme aracı, tarih çelişkisi veya ek kayıt katmanı izi bulunmadı.")
+
+    elapsed = time.perf_counter() - t0
+    peak_ram = get_peak_ram_mb()
+
+    print(
+        f"[DEBUG PDF] {filename} | ver={pdf_version} pages={page_count} | rev={logical_revisions} (unexp={unexplained_revisions}) | "
+        f"enc={is_encrypted} lin={is_linearized} sig={signature_count} sig_full={sig_covers_whole_file} | "
+        f"creator={creator or '-'} | producer={producer or '-'} | img_only={is_image_only_pdf} | "
+        f"sw={primary_sw_name or '-'} | pts={risk_points} risk={risk_level} | time={elapsed:.2f}s | peak_ram={peak_ram:.1f}MB"
+    )
+
+    return {
+        "file_type": "pdf",
+        "mode_requested": mode,
+        "detected_mode": "document",
+        "sha256": sha256_hash,
+        "is_manipulated": is_manipulated,
+        "risk_level": risk_level,
+        "risk_reasons": risk_reasons,
+        "confidence": round(confidence, 4),
+        "ela_score": embedded_img_result["ela_score"] if embedded_img_result else None,
+        "ela_raw_score": embedded_img_result["ela_raw_score"] if embedded_img_result else None,
+        "ela_q90": embedded_img_result["ela_q90"] if embedded_img_result else None,
+        "ai_score": embedded_img_result["ai_score"] if embedded_img_result else None,
+        "dl_ai_score": embedded_img_result["dl_ai_score"] if embedded_img_result else None,
+        "fft_score": embedded_img_result["fft_score"] if embedded_img_result else None,
+        "ela_hotspot_detected": embedded_img_result["ela_hotspot_detected"] if embedded_img_result else False,
+        "copy_move_detected": embedded_img_result["copy_move_detected"] if embedded_img_result else False,
+        "copy_move_matches": embedded_img_result["copy_move_matches"] if embedded_img_result else 0,
+        "suspicious_regions": embedded_img_result["suspicious_regions"] if embedded_img_result else [],
+        "editing_software_detected": bool(design_tools or pdf_editor_tools),
+        "editing_software_name": primary_sw_name,
+        "editing_software_category": primary_sw_cat,
+        "exif_software": producer or creator,
+        "camera_exif_detected": False,
+        "metadata_ai_detected": has_ai_meta,
+        "metadata_reason": meta_reason,
+        "social_media_detected": False,
+        "summary": " ".join(summary_parts),
+        "heatmap_base64": embedded_img_result["heatmap_base64"] if embedded_img_result else None,
+        "pdf_info": {
+            "pdf_version": pdf_version,
+            "page_count": page_count,
+            "file_size_bytes": len(raw_bytes),
+            "is_encrypted": is_encrypted,
+            "is_linearized": is_linearized,
+            "eof_count": eof_count,
+            "logical_revisions": logical_revisions,
+            "unexplained_revisions": unexplained_revisions,
+            "creator": creator,
+            "producer": producer,
+            "author": author,
+            "title": title,
+            "creation_date_iso": create_dt.isoformat() if create_dt else "",
+            "mod_date_iso": mod_dt.isoformat() if mod_dt else "",
+            "creation_date_display": _format_dt_tr(create_dt),
+            "mod_date_display": _format_dt_tr(mod_dt),
+            "date_anomaly": date_anomaly,
+            "date_modified_later": date_modified_later,
+            "date_diff_minutes": date_diff_minutes,
+            "all_creators": all_creators[:5],
+            "all_producers": all_producers[:5],
+            "xmp_creator_tool": xmp_creator_tool,
+            "xmp_producer": xmp_producer,
+            "xmp_history_tools": xmp_history_tools[:6],
+            "has_producer_mismatch": has_producer_mismatch,
+            "software_findings": software_findings[:10],
+            "has_digital_signature": has_digital_signature,
+            "signature_count": signature_count,
+            "signature_covers_whole_file": sig_covers_whole_file,
+            "bytes_after_signature": bytes_after_signature,
+            "signer_names": signer_names,
+            "has_javascript": has_javascript,
+            "has_embedded_files": has_embedded_files,
+            "has_annotations": has_annotations,
+            "annotation_types": sorted(annot_types_found),
+            "image_count": image_count,
+            "has_selectable_text": has_selectable_text,
+            "is_image_only_pdf": is_image_only_pdf,
+            "embedded_jpeg_scanned": len(embedded_jpegs),
+            "embedded_jpeg_software": embedded_jpeg_software,
+            "positive_signals": positive_signals,
+            "info_notes": info_notes,
+        },
+    }
+
+
+# ---------------------------------------------------------
+# 4. API ENDPOINT'LERİ
 # ---------------------------------------------------------
 @app.api_route("/", methods=["GET", "HEAD"])
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     return {
         "status": "ok",
-        "version": "3.8",
+        "version": "3.9",
         "ela_model": True,
         "ai_model": ai_model is not None,
         "hybrid_detection": True,
         "software_trace_detection": True,
         "copy_move_detection": True,
         "region_localization": True,
+        "pdf_analysis": True,
     }
 
 
 @app.post("/analyze")
-async def analyze_image(
+@app.post("/analyze-pdf")
+async def analyze_file(
     file: UploadFile = File(...),
     mode: str = Form("auto"),
 ):
@@ -976,22 +1806,36 @@ async def analyze_image(
     if len(raw_bytes) > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=413,
-            detail="Görsel boyutu çok büyük (maksimum 20 MB).",
+            detail="Dosya boyutu çok büyük (maksimum 20 MB).",
         )
 
-    filename = file.filename or "upload.jpg"
+    filename = file.filename or "upload"
+    content_type = (file.content_type or "").lower()
+    is_pdf = (
+        filename.lower().endswith(".pdf")
+        or content_type == "application/pdf"
+        or _is_valid_pdf_bytes(raw_bytes)
+    )
+
     try:
+        if is_pdf:
+            if not _is_valid_pdf_bytes(raw_bytes):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Geçersiz veya bozuk PDF dosyası.",
+                )
+            return await run_in_threadpool(run_pdf_analysis_pipeline, raw_bytes, filename, mode)
         return await run_in_threadpool(run_analysis_pipeline, raw_bytes, filename, mode)
     except HTTPException:
         raise
     except (UnidentifiedImageError, Image.DecompressionBombError):
         raise HTTPException(
             status_code=400,
-            detail="Geçersiz veya desteklenmeyen görsel dosyası.",
+            detail="Geçersiz veya desteklenmeyen görsel/PDF dosyası.",
         )
     except Exception as exc:
         print(f"[ERROR] {filename} analiz hatası: {exc}")
         raise HTTPException(
             status_code=500,
-            detail="Görsel analiz edilirken sunucu tarafında bir hata oluştu.",
+            detail="Dosya analiz edilirken sunucu tarafında bir hata oluştu.",
         )
