@@ -17,12 +17,25 @@ from fastapi.middleware.cors import CORSMiddleware
 
 # Düşük RAM'li ücretsiz sunucularda bellek ve thread şişmesini önle
 torch.set_num_threads(1)
+cv2.setNumThreads(1)
 
-# Aşırı büyük/sahte piksel bombalarına karşı üst sınır (normal telefon kameralarını etkilemez)
+# Render 512 MB Free planı için üst çözünürlük ve dosya boyutu sınırları
 Image.MAX_IMAGE_PIXELS = 40_000_000
 MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024  # 20 MB
+ELA_MAX_SIDE = 1600
+WORK_MAX_SIDE = 1024
 
-app = FastAPI(title="TracaLens API v3.6 (Free-Tier Low-RAM - Native q90 ELA + Calibrated FFT)")
+
+def get_peak_ram_mb() -> float:
+    """Linux üzerinde sürecin ulaştığı tepe RAM kullanımını MB olarak döner."""
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    except Exception:
+        return -1.0
+
+
+app = FastAPI(title="TracaLens API v3.7 (512MB Ultra Low-RAM - Native q90 ELA + Calibrated FFT)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -77,6 +90,9 @@ if os.path.exists(AI_MODEL_PATH):
 else:
     print("ℹ️ tracalens_model_ai.pth bulunamadı, sadece ELA + Hibrit analiz çalışacak.")
 
+gc.collect()
+print(f"ℹ️ Başlangıç tepe RAM: {get_peak_ram_mb():.1f} MB")
+
 img_transform = transforms.Compose([
     transforms.Resize((224, 224)),
     transforms.ToTensor(),
@@ -98,8 +114,8 @@ def resize_keep_aspect(image: Image.Image, max_side: int = 1024) -> Image.Image:
 
 def compute_ela_and_spatial(image: Image.Image, quality: int = 90) -> tuple[Image.Image, dict, int]:
     """
-    Eğitimdeki (quality=90, max_diff ölçekleme) ELA dönüşümünün aynısını yapar ve
-    bellek dostu şekilde uzamsal montaj odağı (hotspot) metriklerini hesaplar.
+    Eğitimdeki (quality=90, max_diff ölçekleme) ELA dönüşümünü yapar ve
+    tam boyutlu NumPy dizisi açmadan uzamsal metrikleri hesaplar.
     """
     buf = io.BytesIO()
     image.save(buf, format="JPEG", quality=quality)
@@ -116,13 +132,16 @@ def compute_ela_and_spatial(image: Image.Image, quality: int = 90) -> tuple[Imag
     max_diff = max([ex[1] for ex in extrema]) or 1
     scale = 255.0 / max_diff
 
-    # Ham fark istatistiklerini 2x alt-örneklemeyle (düşük RAM) hesapla
-    raw_arr = np.asarray(raw_diff, dtype=np.uint8)
-    raw_step = np.ascontiguousarray(raw_arr[::2, ::2])
-    raw_gray = cv2.cvtColor(raw_step, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Ham fark istatistiklerini 512 px alt-örneklemeyle (minimum RAM) hesapla
+    raw_diff_small = resize_keep_aspect(raw_diff, max_side=512)
+    raw_small_arr = np.array(raw_diff_small, dtype=np.uint8)
+    if raw_diff_small is not raw_diff:
+        raw_diff_small.close()
+    del raw_diff_small
+    raw_gray = cv2.cvtColor(raw_small_arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
     raw_mean = float(raw_gray.mean())
     raw_p99 = float(np.percentile(raw_gray, 99))
-    del raw_arr, raw_step, raw_gray
+    del raw_small_arr, raw_gray
 
     ela_img = ImageEnhance.Brightness(raw_diff).enhance(scale)
     raw_diff.close()
@@ -130,10 +149,10 @@ def compute_ela_and_spatial(image: Image.Image, quality: int = 90) -> tuple[Imag
 
     ela_small = resize_keep_aspect(ela_img, max_side=512)
     ela_arr = np.array(ela_small, dtype=np.float32)
-    ela_gray = cv2.cvtColor(ela_arr.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
     if ela_small is not ela_img:
         ela_small.close()
     del ela_small
+    ela_gray = cv2.cvtColor(ela_arr.astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
 
     ela_mean = float(ela_arr.mean())
     ela_std = float(ela_arr.std())
@@ -337,7 +356,7 @@ def compute_fft_ai_score(image: Image.Image) -> float:
     return float(np.clip(score, 0.0, 1.0))
 
 
-def generate_ela_heatmap_base64(ela_pil: Image.Image, max_side: int = 800) -> str:
+def generate_ela_heatmap_base64(ela_pil: Image.Image, max_side: int = 600) -> str:
     ela_vis = resize_keep_aspect(ela_pil, max_side=max_side)
     ela_np = np.array(ela_vis)
     if ela_vis is not ela_pil:
@@ -347,13 +366,13 @@ def generate_ela_heatmap_base64(ela_pil: Image.Image, max_side: int = 800) -> st
     del ela_np
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
     heatmap = cv2.applyColorMap(gray, cv2.COLORMAP_JET)
-    _, buffer = cv2.imencode(".jpg", heatmap, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    _, buffer = cv2.imencode(".jpg", heatmap, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
     del gray, heatmap
     return base64.b64encode(buffer).decode("utf-8")
 
 
 def run_analysis_pipeline(raw_bytes: bytes, filename: str) -> dict:
-    """Tüm analiz hattı RAM üzerinde, ara bellekleri anında serbest bırakarak çalışır."""
+    """512 MB ücretsiz sunucu sınırına uygun, düşük bellek tüketimli analiz hattı."""
     t0 = time.perf_counter()
 
     with Image.open(io.BytesIO(raw_bytes)) as orig_img:
@@ -361,43 +380,55 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str) -> dict:
         has_ai_meta, meta_reason = check_ai_metadata_signature(raw_bytes, orig_img)
         has_camera_exif, camera_info = detect_camera_exif(orig_img)
 
-        pil_img = ImageOps.exif_transpose(orig_img).convert("RGB")
-        orig_w, orig_h = pil_img.size
+        orig_w, orig_h = orig_img.size
+        orientation = orig_img.getexif().get(274)
+        if orientation in (5, 6, 7, 8):
+            orig_w, orig_h = orig_h, orig_w
 
-    # --- KATMAN 3A: Ham Çözünürlükte q=90 ELA (Eğitimle birebir aynı) ---
-    ela_input_img = resize_keep_aspect(pil_img, max_side=4096)
-    main_ela_img, spatial, max_diff = compute_ela_and_spatial(ela_input_img, quality=90)
+        # Yüksek çözünürlüklü JPEG'leri tam boyutta RAM'e açmadan doğrudan küçülterek decode et
+        if orig_img.format == "JPEG":
+            orig_img.draft("RGB", (ELA_MAX_SIDE, ELA_MAX_SIDE))
+
+        pil_img = ImageOps.exif_transpose(orig_img)
+        if pil_img.mode != "RGB":
+            rgb_img = pil_img.convert("RGB")
+            if pil_img is not orig_img:
+                pil_img.close()
+            pil_img = rgb_img
+        elif pil_img is orig_img:
+            pil_img = orig_img.copy()
+
+    # In-place küçültme (ekstra tam boyutlu kopya oluşturmaz)
+    pil_img.thumbnail((ELA_MAX_SIDE, ELA_MAX_SIDE), Image.Resampling.LANCZOS)
+
+    # --- KATMAN 3A: q=90 ELA ---
+    main_ela_img, spatial, max_diff = compute_ela_and_spatial(pil_img, quality=90)
 
     with torch.inference_mode():
         t90 = img_transform(main_ela_img).unsqueeze(0).to(device)
         ela_raw_score = float(torch.sigmoid(ela_model(t90)).item())
         del t90
 
-    heatmap_b64 = generate_ela_heatmap_base64(main_ela_img)
+    heatmap_b64 = generate_ela_heatmap_base64(main_ela_img, max_side=600)
     main_ela_img.close()
     del main_ela_img
+    gc.collect()
 
-    # --- KATMAN 2 & 3B için küçük çalışma kopyasına geçip büyük görseli hemen boşalt ---
-    work_img = resize_keep_aspect(pil_img, max_side=1024)
-    if ela_input_img is not pil_img:
-        ela_input_img.close()
-    if work_img is not pil_img:
-        pil_img.close()
-    del ela_input_img, pil_img
-
-    fft_score = compute_fft_ai_score(work_img)
+    # --- KATMAN 2 & 3B: Küçültülmüş görselle FFT ve AI modeli ---
+    pil_img.thumbnail((WORK_MAX_SIDE, WORK_MAX_SIDE), Image.Resampling.LANCZOS)
+    fft_score = compute_fft_ai_score(pil_img)
 
     dl_ai_score = 0.0
     ai_logit = 0.0
     if ai_model is not None:
         with torch.inference_mode():
-            tensor_rgb = img_transform(work_img).unsqueeze(0).to(device)
+            tensor_rgb = img_transform(pil_img).unsqueeze(0).to(device)
             ai_logit = float(ai_model(tensor_rgb).item())
             dl_ai_score = float(torch.sigmoid(torch.tensor(ai_logit)).item())
             del tensor_rgb
 
-    work_img.close()
-    del work_img
+    pil_img.close()
+    del pil_img
     gc.collect()
 
     # --- ELA Kararı ---
@@ -472,6 +503,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str) -> dict:
         parts.append("Görsel büyük olasılıkla orijinal görünüyor.")
 
     elapsed = time.perf_counter() - t0
+    peak_ram = get_peak_ram_mb()
 
     print(
         f"[DEBUG] {filename} | orig={orig_w}x{orig_h} | "
@@ -482,7 +514,8 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str) -> dict:
         f"raw_mean={spatial['raw_mean']:.2f} raw_p99={spatial['raw_p99']:.1f} | "
         f"blk_med={spatial['block_median']:.1f} blk_p95={spatial['block_p95']:.1f} "
         f"spread={spatial['block_spread']:.2f} hotspot={spatial['has_local_hotspot']} "
-        f"uniform={spatial['is_uniform_ela']} | meta={has_ai_meta} | time={elapsed:.2f}s"
+        f"uniform={spatial['is_uniform_ela']} | meta={has_ai_meta} | "
+        f"time={elapsed:.2f}s | peak_ram={peak_ram:.1f}MB"
     )
 
     return {
