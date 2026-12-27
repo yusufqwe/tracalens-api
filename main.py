@@ -41,7 +41,7 @@ def get_peak_ram_mb() -> float:
         return -1.0
 
 
-app = FastAPI(title="TracaLens API v4.0 (Calibrated AI + Low-RAM Forensics + PDF Inspection)")
+app = FastAPI(title="TracaLens API v4.1 (Camera FP Fix + Calibrated AI + PDF Inspection)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -78,14 +78,12 @@ def build_ai_effnet():
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Motor 1: ELA + Manipülasyon / Montaj Modeli (Au=0, Tp=1, quality=90)
 ELA_MODEL_PATH = os.path.join(BASE_DIR, "tracalens_model_ela.pth")
 ela_model = build_ela_effnet().to(device)
 ela_model.load_state_dict(torch.load(ELA_MODEL_PATH, map_location=device))
 ela_model.eval()
 print(f"✅ ELA modeli yüklendi: tracalens_model_ela.pth (device={device})")
 
-# Motor 2: AI-Generated Modeli
 AI_MODEL_PATH = os.path.join(BASE_DIR, "tracalens_model_ai.pth")
 ai_model = None
 if os.path.exists(AI_MODEL_PATH):
@@ -123,10 +121,6 @@ def resize_keep_aspect(image: Image.Image, max_side: int = 1024) -> Image.Image:
 
 
 def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
-    """
-    Sıkıştırılmış piksel akışını atlayıp yalnızca gerçek meta veri bloklarını
-    (JPEG APP/COM, PNG tEXt/iTXt/zTXt/eXIf/caBX, WebP EXIF/XMP) küçük harfli olarak döner.
-    """
     chunks: list[bytes] = []
     total = 0
     n = len(raw_bytes)
@@ -210,7 +204,6 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
 
 
 def find_suspicious_ela_regions(ela_gray_small: np.ndarray, has_local_hotspot: bool) -> list[dict]:
-    """512 px ELA gri haritasından yüksek enerjili şüpheli bölgeleri normalize kutu olarak döner."""
     if not has_local_hotspot:
         return []
     gh, gw = ela_gray_small.shape
@@ -257,10 +250,6 @@ def compute_ela_and_spatial(
     image: Image.Image,
     quality: int = 90,
 ) -> tuple[Image.Image, dict, int, list[dict]]:
-    """
-    Eğitimdeki (quality=90, max_diff ölçekleme) ELA dönüşümünü yapar,
-    tam boyutlu NumPy dizisi açmadan uzamsal metrikleri ve şüpheli bölgeleri çıkarır.
-    """
     buf = io.BytesIO()
     image.save(buf, format="JPEG", quality=quality)
     buf.seek(0)
@@ -345,10 +334,6 @@ def compute_ela_and_spatial(
 
 
 def detect_copy_move(image: Image.Image) -> tuple[bool, int, list[dict]]:
-    """
-    Düşük RAM'li ORB eşleşmesi ve yer değiştirme vektörü kümeleme ile
-    kopyala-yapıştır (klonlama) izlerini arar.
-    """
     small = resize_keep_aspect(image, max_side=512)
     w, h = small.size
     arr = np.array(small)
@@ -461,6 +446,8 @@ def detect_social_media_hint(image: Image.Image, raw_bytes: bytes, filename: str
         return True
     exif = image.getexif()
     w, h = image.size
+    if max(w, h) >= 2000:
+        return False
     if len(exif) == 0 and max(w, h) <= 1600 and len(raw_bytes) < 500_000:
         return True
     return False
@@ -476,7 +463,6 @@ def detect_screenshot_hint(filename: str, exif_software: str) -> bool:
 
 
 def detect_camera_exif(image: Image.Image) -> tuple[bool, str]:
-    """Gerçek telefon/kamera EXIF etiketlerini (Make, Model, ExposureTime vb.) kontrol eder."""
     try:
         exif = image.getexif()
     except Exception:
@@ -516,7 +502,6 @@ def detect_camera_exif(image: Image.Image) -> tuple[bool, str]:
     return False, ""
 
 
-# Lightroom bilinçli olarak Photoshop'tan önce kontrol edilir (renk ayarı != montaj)
 EDITING_SOFTWARE_SIGNATURES: list[tuple[bytes, str, str]] = [
     (b"adobe photoshop lightroom", "Adobe Lightroom", "color"),
     (b"lightroom", "Adobe Lightroom", "color"),
@@ -560,7 +545,6 @@ def check_editing_software_signature(
     meta_bytes: bytes,
     image: Image.Image,
 ) -> tuple[bool, str, str, str]:
-    """EXIF Software / ProcessingSoftware ve gerçek meta veri bloklarında düzenleyici izi arar."""
     exif_software_raw = ""
     try:
         exif = image.getexif()
@@ -585,7 +569,6 @@ def check_editing_software_signature(
 
 
 def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) -> tuple[bool, str]:
-    """Gerçek meta veri blokları ve (varsa) EXIF içinde yapay zekâ dijital imzalarını tarar."""
     signatures = {
         b"c2pa": "C2PA Dijital İçerik Kimliği",
         b"synthid": "Google SynthID / Imagen İzleri",
@@ -648,11 +631,6 @@ def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) ->
 
 
 def compute_fft_ai_score(image: Image.Image) -> float:
-    """
-    En-boy oranını bozmadan merkezden 512x512 kırparak FFT, Laplacian ve gürültü ölçer.
-    Sosyal medya / Telegram sıkıştırmasından geçmiş görsellerde sıfırda kilitlenmemesi için
-    kademeli (sürekli) puanlama kullanır.
-    """
     w, h = image.size
     short_side = min(w, h)
     if short_side > 512:
@@ -698,7 +676,6 @@ def compute_fft_ai_score(image: Image.Image) -> float:
     noise_score = float(np.clip((5.2 - noise_std) / 3.0, 0.0, 1.0)) * 0.40
 
     score = ratio_score + lap_score + noise_score
-
     print(
         f"[DEBUG FFT] ratio={ratio:.3f} (s={ratio_score:.2f}) | "
         f"lap_var={lap_var:.1f} (s={lap_score:.2f}) | "
@@ -723,7 +700,6 @@ def generate_ela_heatmap_base64(ela_pil: Image.Image, max_side: int = 600) -> st
 
 
 def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -> dict:
-    """512 MB ücretsiz sunucu sınırına uygun, düşük bellek tüketimli görsel analiz hattı."""
     t0 = time.perf_counter()
 
     req_mode = (mode or "auto").strip().lower()
@@ -761,6 +737,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     del meta_bytes
 
+    is_high_res_camera_like = max(orig_w, orig_h) >= 2000 and not is_social
     detected_mode = (
         req_mode
         if req_mode != "auto"
@@ -769,7 +746,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     pil_img.thumbnail((ELA_MAX_SIDE, ELA_MAX_SIDE), Image.Resampling.LANCZOS)
 
-    # --- KATMAN 3A: q=90 ELA + Şüpheli Bölge Koordinatları ---
+    # --- KATMAN 3A: q=90 ELA ---
     main_ela_img, spatial, max_diff, ela_regions = compute_ela_and_spatial(pil_img, quality=90)
 
     with torch.inference_mode():
@@ -800,10 +777,10 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     del pil_img
     gc.collect()
 
-    # --- ELA Kararı (Gerçek kamera yanlış alarmlarını azaltmak için sıkılaştırıldı) ---
+    # --- ELA Kararı ---
     ela_score = ela_raw_score
     low_variance_note = False
-    if has_camera_exif and not has_ai_meta and spatial["is_uniform_ela"]:
+    if (has_camera_exif or is_high_res_camera_like) and not has_ai_meta and spatial["is_uniform_ela"]:
         ela_score = ela_raw_score * 0.45
         low_variance_note = True
 
@@ -814,13 +791,13 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         ela_threshold = 0.84
         is_ela_fake = (ela_score >= ela_threshold) and spatial["has_local_hotspot"]
     else:
-        ela_threshold = 0.80 if is_social else 0.76
+        ela_threshold = 0.80 if is_social else 0.78
         is_ela_fake = (
             (ela_score >= ela_threshold and spatial["has_local_hotspot"])
-            or (ela_score >= 0.88 and not has_camera_exif)
+            or (ela_score >= 0.88 and not has_camera_exif and not is_high_res_camera_like)
         )
 
-    # --- Birleşik AI Skoru (Kamera EXIF yanlış alarmını azaltmak için kalibre edildi) ---
+    # --- Birleşik AI Skoru (Gerçek kamera yanlış alarmına karşı çift kilit) ---
     if has_ai_meta:
         ai_score = max(0.95, dl_ai_score)
         is_ai_fake = True
@@ -831,21 +808,25 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             if is_social and not has_camera_exif:
                 blended = (0.55 * dl_ai_score) + (0.45 * fft_score)
             else:
-                blended = (0.68 * dl_ai_score) + (0.32 * fft_score)
-            ai_score = max(dl_ai_score, blended) if dl_ai_score >= 0.70 else blended
+                blended = (0.65 * dl_ai_score) + (0.35 * fft_score)
+            ai_score = max(dl_ai_score, blended) if (dl_ai_score >= 0.85 and fft_score >= 0.45) else blended
 
+        # Kamera EXIF veya yüksek çözünürlüklü ham kamera boyutunda yanlış alarmı bastır
         if has_camera_exif:
-            if dl_ai_score < 0.85:
-                ai_score *= 0.55
-            ai_threshold = 0.84
+            if dl_ai_score < 0.90:
+                ai_score *= 0.45
+            ai_threshold = 0.88
+        elif is_high_res_camera_like and fft_score < 0.45:
+            ai_score *= 0.55
+            ai_threshold = 0.82
         else:
-            ai_threshold = 0.62 if is_social else 0.70
+            ai_threshold = 0.68 if is_social else 0.82
 
         ai_score = float(np.clip(ai_score, 0.0, 1.0))
         is_ai_fake = ai_score >= ai_threshold
     else:
         ai_score = 0.0 if detected_mode == "document" else fft_score * (0.55 if has_camera_exif else 1.0)
-        ai_threshold = 0.84 if has_camera_exif else 0.68
+        ai_threshold = 0.88 if has_camera_exif else 0.72
         is_ai_fake = ai_score >= ai_threshold
 
     # --- Genel Karar, Risk Seviyesi ve Gerekçeler ---
@@ -873,7 +854,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     if is_manipulated:
         risk_level = "high"
-    elif has_edit_sw or spatial["has_local_hotspot"] or (ai_score >= 0.45 and not has_camera_exif):
+    elif has_edit_sw or spatial["has_local_hotspot"] or (ai_score >= 0.50 and not has_camera_exif and not is_high_res_camera_like):
         risk_level = "medium"
     else:
         risk_level = "low"
@@ -891,11 +872,11 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     else:
         fake_risk = (0.55 * ela_score) + (0.45 * ai_score)
         raw_conf = 1.0 - (fake_risk * 0.65)
-        max_safe_conf = 0.92 if has_camera_exif else (0.72 if is_social else 0.80)
+        max_safe_conf = 0.92 if (has_camera_exif or is_high_res_camera_like) else (0.72 if is_social else 0.80)
         confidence = float(np.clip(min(raw_conf, max_safe_conf), 0.50, 0.95))
 
     if not is_manipulated and risk_level == "low":
-        if (not has_camera_exif) and (fft_score >= 0.65 or ai_score >= 0.42):
+        if (not has_camera_exif) and (not is_high_res_camera_like) and (fft_score >= 0.65 or ai_score >= 0.45):
             risk_level = "medium"
             if "Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin." not in risk_reasons:
                 risk_reasons.append("Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin.")
@@ -924,7 +905,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         parts.append(f"Kamera EXIF verisi doğrulandı ({camera_info}).")
 
     if low_variance_note:
-        parts.append("Not: ELA haritası tekdüze (yerel montaj odağı yok) ve kamera EXIF verisi mevcut olduğu için skor dengelendi.")
+        parts.append("Not: ELA haritası tekdüze (yerel montaj odağı yok) ve kamera profili mevcut olduğu için skor dengelendi.")
     if is_social:
         parts.append("Not: Sosyal medya/yeniden sıkıştırma izi algılandığı için ELA eşiği toleranslı tutuldu ve AI dokusal sinyali güçlendirildi.")
     if detected_mode == "screenshot":
@@ -954,7 +935,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     print(
         f"[DEBUG IMG] {filename} | mode={detected_mode} | orig={orig_w}x{orig_h} | "
-        f"ai_model_loaded={ai_model is not None} | "
+        f"ai_model_loaded={ai_model is not None} | hi_res_cam={is_high_res_camera_like} | "
         f"exif_cam={has_camera_exif} ({camera_info or '-'}) | sw={edit_sw_name or '-'} ({edit_sw_cat or '-'}) | "
         f"cm={copy_move_detected} ({copy_move_matches}) | regs={len(suspicious_regions)} | "
         f"social={is_social} | dl_ai={dl_ai_score:.4f} (logit={ai_logit:.2f}) fft={fft_score:.2f} "
@@ -1359,7 +1340,6 @@ def _is_valid_pdf_bytes(raw_bytes: bytes) -> bool:
 
 
 def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "document") -> dict:
-    """Saf Python ile düşük RAM'li PDF dekont/fatura/sözleşme iç yapı ve sahtecilik ön incelemesi."""
     t0 = time.perf_counter()
     sha256_hash = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -1804,7 +1784,7 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
 def health_check():
     return {
         "status": "ok",
-        "version": "4.0",
+        "version": "4.1",
         "ela_model": True,
         "ai_model": ai_model is not None,
         "hybrid_detection": True,
