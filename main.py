@@ -41,7 +41,7 @@ def get_peak_ram_mb() -> float:
         return -1.0
 
 
-app = FastAPI(title="TracaLens API v4.2 (Balanced Camera + AI Detection + PDF Inspection)")
+app = FastAPI(title="TracaLens API v4.3 (FFT-Zero Safe AI Detection + Camera FP Guard)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -133,7 +133,6 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
         chunks.append(data[:slice_len])
         total += slice_len
 
-    # JPEG
     if n >= 4 and raw_bytes[:2] == b"\xff\xd8":
         i = 2
         while i + 4 <= n and total < MAX_META_SCAN_BYTES:
@@ -158,7 +157,6 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
             i += 2 + seg_len
         return b"\n".join(chunks).lower()
 
-    # PNG
     if n >= 8 and raw_bytes[:8] == b"\x89PNG\r\n\x1a\n":
         i = 8
         while i + 8 <= n and total < MAX_META_SCAN_BYTES:
@@ -186,7 +184,6 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
             i = dend + 4
         return b"\n".join(chunks).lower()
 
-    # WebP (RIFF)
     if n >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
         i = 12
         while i + 8 <= n and total < MAX_META_SCAN_BYTES:
@@ -797,7 +794,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             or (ela_score >= 0.88 and not has_camera_exif and not is_high_res_camera_like)
         )
 
-    # --- Birleşik AI Skoru (Kamera korumalı + Sosyal/Telegram AI yüksek oranda yakalanır) ---
+    # --- Birleşik AI Skoru (FFT=0 iken B0 AI'yi boğmadan kırmızı/yüksek risk üretir) ---
     if has_ai_meta:
         ai_score = max(0.95, dl_ai_score)
         is_ai_fake = True
@@ -806,23 +803,28 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             ai_score = dl_ai_score
         else:
             if is_social and not has_camera_exif:
-                blended = (0.62 * dl_ai_score) + (0.38 * fft_score)
-            else:
                 blended = (0.68 * dl_ai_score) + (0.32 * fft_score)
-            ai_score = max(dl_ai_score, blended) if (dl_ai_score >= 0.72 and fft_score >= 0.30) else blended
+            else:
+                blended = (0.72 * dl_ai_score) + (0.28 * fft_score)
+            if dl_ai_score >= 0.75:
+                ai_score = max(blended, dl_ai_score * 0.92)
+            else:
+                ai_score = blended
 
         if has_camera_exif:
             if dl_ai_score < 0.90:
                 ai_score *= 0.45
             ai_threshold = 0.88
-        elif is_high_res_camera_like and fft_score < 0.45:
+            strong_dl_ai = False
+        elif is_high_res_camera_like and fft_score < 0.45 and dl_ai_score < 0.85:
             ai_score *= 0.55
             ai_threshold = 0.82
+            strong_dl_ai = False
         else:
-            ai_threshold = 0.52 if is_social else 0.68
+            ai_threshold = 0.52 if is_social else 0.65
+            strong_dl_ai = dl_ai_score >= 0.78
 
         ai_score = float(np.clip(ai_score, 0.0, 1.0))
-        strong_dl_ai = (not has_camera_exif) and (dl_ai_score >= 0.72 and fft_score >= 0.35)
         is_ai_fake = (ai_score >= ai_threshold) or strong_dl_ai
     else:
         ai_score = 0.0 if detected_mode == "document" else fft_score * (0.55 if has_camera_exif else 1.0)
@@ -1784,7 +1786,7 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
 def health_check():
     return {
         "status": "ok",
-        "version": "4.2",
+        "version": "4.3",
         "ela_model": True,
         "ai_model": ai_model is not None,
         "hybrid_detection": True,
