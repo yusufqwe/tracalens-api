@@ -41,7 +41,7 @@ def get_peak_ram_mb() -> float:
         return -1.0
 
 
-app = FastAPI(title="TracaLens API v3.9 (Low-RAM + Image Forensics + PDF Inspection)")
+app = FastAPI(title="TracaLens API v4.0 (Calibrated AI + Low-RAM Forensics + PDF Inspection)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -89,12 +89,16 @@ print(f"✅ ELA modeli yüklendi: tracalens_model_ela.pth (device={device})")
 AI_MODEL_PATH = os.path.join(BASE_DIR, "tracalens_model_ai.pth")
 ai_model = None
 if os.path.exists(AI_MODEL_PATH):
-    ai_model = build_ai_effnet().to(device)
-    ai_model.load_state_dict(torch.load(AI_MODEL_PATH, map_location=device))
-    ai_model.eval()
-    print("✅ AI-Generated modeli yüklendi: tracalens_model_ai.pth")
+    try:
+        ai_model = build_ai_effnet().to(device)
+        ai_model.load_state_dict(torch.load(AI_MODEL_PATH, map_location=device))
+        ai_model.eval()
+        print("✅ AI-Generated modeli yüklendi: tracalens_model_ai.pth")
+    except Exception as exc:
+        ai_model = None
+        print(f"❌ tracalens_model_ai.pth yüklenirken hata oluştu: {exc}")
 else:
-    print("ℹ️ tracalens_model_ai.pth bulunamadı, sadece ELA + Hibrit analiz çalışacak.")
+    print("⚠️ tracalens_model_ai.pth bulunamadı, sadece ELA + FFT Hibrit analiz çalışacak.")
 
 gc.collect()
 print(f"ℹ️ Başlangıç tepe RAM: {get_peak_ram_mb():.1f} MB")
@@ -145,7 +149,7 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
             if marker == 0xFF:
                 i += 1
                 continue
-            if marker in (0xD9, 0xDA):  # EOI veya SOS (piksel verisi başlangıcı)
+            if marker in (0xD9, 0xDA):  # EOI veya SOS
                 break
             if marker == 0x01 or (0xD0 <= marker <= 0xD7):
                 i += 2
@@ -272,7 +276,6 @@ def compute_ela_and_spatial(
     max_diff = max([ex[1] for ex in extrema]) or 1
     scale = 255.0 / max_diff
 
-    # Ham fark istatistiklerini 512 px alt-örneklemeyle (minimum RAM) hesapla
     raw_diff_small = resize_keep_aspect(raw_diff, max_side=512)
     raw_small_arr = np.array(raw_diff_small, dtype=np.uint8)
     if raw_diff_small is not raw_diff:
@@ -319,7 +322,7 @@ def compute_ela_and_spatial(
         ela_p99 >= 95.0 and block_p95 >= 28.0 and block_spread >= 3.5
     )
     is_uniform_ela = (
-        ela_mean < 20.0 and ela_std < 16.0 and not has_local_hotspot
+        ela_mean < 24.0 and ela_std < 20.0 and not has_local_hotspot
     )
 
     ela_regions = find_suspicious_ela_regions(ela_gray, has_local_hotspot)
@@ -344,7 +347,7 @@ def compute_ela_and_spatial(
 def detect_copy_move(image: Image.Image) -> tuple[bool, int, list[dict]]:
     """
     Düşük RAM'li ORB eşleşmesi ve yer değiştirme vektörü kümeleme ile
-    kopyala-yapıştır (klonlama) izlerini arar; tekrarlanan doku/fayans/yazı için muhafazakârdır.
+    kopyala-yapıştır (klonlama) izlerini arar.
     """
     small = resize_keep_aspect(image, max_side=512)
     w, h = small.size
@@ -488,8 +491,9 @@ def detect_camera_exif(image: Image.Image) -> tuple[bool, str]:
     model = str(model_raw).strip(" \x00") if model_raw else ""
 
     ai_keywords = [
-        "google ai", "imagen", "openai", "chatgpt", "midjourney",
-        "dall-e", "firefly", "stable diffusion", "ai generated", "flux",
+        "google ai", "gemini", "imagen", "openai", "chatgpt", "sora",
+        "midjourney", "dall-e", "firefly", "stable diffusion", "ai generated",
+        "flux", "ideogram", "leonardo", "grok", "meta ai",
     ]
     combined = f"{make} {model}".strip()
     if any(kw in combined.lower() for kw in ai_keywords):
@@ -589,12 +593,25 @@ def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) ->
         b"trainedalgorithmicmedia": "IPTC AI-Üretimi Etiketi",
         b"openai": "OpenAI / ChatGPT Üretimi",
         b"chatgpt": "ChatGPT Görsel Üretimi",
+        b"sora": "OpenAI Sora Üretimi",
         b"midjourney": "Midjourney",
         b"dall-e": "DALL-E",
+        b"dalle": "DALL-E",
         b"stable diffusion": "Stable Diffusion",
+        b"automatic1111": "Stable Diffusion (A1111)",
+        b"comfyui": "ComfyUI / Diffusion",
         b"firefly": "Adobe Firefly",
         b"flux ai": "Flux AI",
         b"flux.1": "Flux AI",
+        b"gemini": "Google Gemini AI Üretimi",
+        b"imagen": "Google Imagen AI Üretimi",
+        b"ideogram": "Ideogram AI",
+        b"leonardo.ai": "Leonardo AI",
+        b"grok": "xAI Grok Görsel Üretimi",
+        b"meta ai": "Meta AI Üretimi",
+        b"imagine with meta": "Meta AI Üretimi",
+        b"copilot": "Microsoft Copilot / Designer",
+        b"bing image creator": "Bing Image Creator",
     }
     for sig, label in signatures.items():
         if sig in meta_bytes:
@@ -605,8 +622,9 @@ def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) ->
 
     if image is not None:
         exif_keywords = [
-            "google ai", "imagen", "openai", "chatgpt", "midjourney",
-            "dall-e", "firefly", "stable diffusion", "ai generated",
+            "google ai", "gemini", "imagen", "openai", "chatgpt", "sora",
+            "midjourney", "dall-e", "firefly", "stable diffusion", "ai generated",
+            "ideogram", "leonardo", "grok", "meta ai", "copilot",
         ]
         try:
             exif = image.getexif()
@@ -630,7 +648,11 @@ def check_ai_metadata_signature(meta_bytes: bytes, image: Image.Image = None) ->
 
 
 def compute_fft_ai_score(image: Image.Image) -> float:
-    """En-boy oranını bozmadan merkezden 512x512 kırparak FFT, Laplacian ve gürültü ölçer."""
+    """
+    En-boy oranını bozmadan merkezden 512x512 kırparak FFT, Laplacian ve gürültü ölçer.
+    Sosyal medya / Telegram sıkıştırmasından geçmiş görsellerde sıfırda kilitlenmemesi için
+    kademeli (sürekli) puanlama kullanır.
+    """
     w, h = image.size
     short_side = min(w, h)
     if short_side > 512:
@@ -671,17 +693,17 @@ def compute_fft_ai_score(image: Image.Image) -> float:
     noise_std = float(np.std(gray - blur))
     del f, fshift, magnitude, blur, gray
 
-    score = 0.0
-    if ratio < 0.56:
-        score += 0.25
-    if lap_var < 150.0:
-        score += 0.20
-    if noise_std < 3.5:
-        score += 0.30
+    # Yumuşak / sürekli puanlama (sıfırda takılmayı azaltır)
+    ratio_score = float(np.clip((0.64 - ratio) / 0.16, 0.0, 1.0)) * 0.35
+    lap_score = float(np.clip((260.0 - lap_var) / 180.0, 0.0, 1.0)) * 0.25
+    noise_score = float(np.clip((5.2 - noise_std) / 3.0, 0.0, 1.0)) * 0.40
+
+    score = ratio_score + lap_score + noise_score
 
     print(
-        f"[DEBUG FFT] ratio={ratio:.3f} | lap_var={lap_var:.1f} | "
-        f"noise_std={noise_std:.2f} | fft_score={score:.2f}"
+        f"[DEBUG FFT] ratio={ratio:.3f} (s={ratio_score:.2f}) | "
+        f"lap_var={lap_var:.1f} (s={lap_score:.2f}) | "
+        f"noise_std={noise_std:.2f} (s={noise_score:.2f}) | fft_score={score:.2f}"
     )
     return float(np.clip(score, 0.0, 1.0))
 
@@ -779,7 +801,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     del pil_img
     gc.collect()
 
-    # --- ELA Kararı (Moda göre kalibrasyon) ---
+    # --- ELA Kararı (Gerçek kamera yanlış alarmlarını azaltmak için sıkılaştırıldı) ---
     ela_score = ela_raw_score
     low_variance_note = False
     if has_camera_exif and not has_ai_meta and spatial["is_uniform_ela"]:
@@ -793,30 +815,37 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         ela_threshold = 0.84
         is_ela_fake = (ela_score >= ela_threshold) and spatial["has_local_hotspot"]
     else:
-        ela_threshold = 0.78 if is_social else 0.72
-        is_ela_fake = ela_score >= ela_threshold
+        ela_threshold = 0.80 if is_social else 0.76
+        # Yerel bir montaj odağı (hotspot) yoksa yüksek kamera HDR ELA'sını tek başına manipülasyon sayma
+        is_ela_fake = (
+            (ela_score >= ela_threshold and spatial["has_local_hotspot"])
+            or (ela_score >= 0.88 and not has_camera_exif)
+        )
 
-    # --- Birleşik AI Skoru ---
+    # --- Birleşik AI Skoru (Telegram / sıkıştırılmış AI görselleri için dengelendi) ---
     if has_ai_meta:
         ai_score = max(0.95, dl_ai_score)
         is_ai_fake = True
     elif ai_model is not None:
         if detected_mode == "document" and dl_ai_score < 0.50:
             ai_score = dl_ai_score
-        elif dl_ai_score < 0.20 and fft_score < 0.90:
-            ai_score = (0.75 * dl_ai_score) + (0.25 * fft_score)
         else:
-            blended = (0.70 * dl_ai_score) + (0.30 * fft_score)
-            ai_score = max(dl_ai_score, blended) if dl_ai_score >= 0.75 else blended
+            # Sıkıştırılmış görselde DL düşse bile FFT sinyali skoru tamamen sıfıra gömmez
+            if is_social and not has_camera_exif:
+                blended = (0.55 * dl_ai_score) + (0.45 * fft_score)
+            else:
+                blended = (0.68 * dl_ai_score) + (0.32 * fft_score)
+            ai_score = max(dl_ai_score, blended) if dl_ai_score >= 0.70 else blended
 
         if has_camera_exif and dl_ai_score < 0.40:
             ai_score *= 0.65
 
         ai_score = float(np.clip(ai_score, 0.0, 1.0))
-        is_ai_fake = ai_score >= 0.65
+        ai_threshold = 0.58 if (is_social and not has_camera_exif) else 0.65
+        is_ai_fake = ai_score >= ai_threshold
     else:
         ai_score = 0.0 if detected_mode == "document" else fft_score * (0.65 if has_camera_exif else 1.0)
-        is_ai_fake = ai_score >= 0.70
+        is_ai_fake = ai_score >= 0.65
 
     # --- Genel Karar, Risk Seviyesi ve Gerekçeler ---
     doc_editor_flag = (detected_mode == "document") and has_edit_sw and (edit_sw_cat == "editor")
@@ -843,7 +872,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     if is_manipulated:
         risk_level = "high"
-    elif has_edit_sw or spatial["has_local_hotspot"]:
+    elif has_edit_sw or spatial["has_local_hotspot"] or (ai_score >= 0.45 and not has_camera_exif):
         risk_level = "medium"
     else:
         risk_level = "low"
@@ -859,7 +888,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             0.78 if copy_move_detected else 0.0,
         )
     else:
-        fake_risk = (0.60 * ela_score) + (0.40 * ai_score)
+        fake_risk = (0.55 * ela_score) + (0.45 * ai_score)
         confidence = float(np.clip(1.0 - (fake_risk * 0.65), 0.55, 0.98))
 
     suspicious_regions = (copy_move_regions + ela_regions)[:6]
@@ -874,6 +903,8 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         parts.append(f"Montaj skoru: %{ela_score*100:.1f} (eşik: %{int(ela_threshold*100)}).")
     parts.append(f"AI skoru: %{ai_score*100:.1f} (DL: %{dl_ai_score*100:.1f}, FFT: %{fft_score*100:.1f}).")
 
+    if ai_model is None:
+        parts.append("Not: Sunucuda DL AI modeli (tracalens_model_ai.pth) yüklü olmadığı için AI analizi yalnızca frekans (FFT) ve meta veriyle yapıldı.")
     if has_edit_sw:
         parts.append(f"Düzenleme yazılımı izi: {edit_sw_name}.")
     if copy_move_detected:
@@ -886,7 +917,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
     if low_variance_note:
         parts.append("Not: ELA haritası tekdüze (yerel montaj odağı yok) ve kamera EXIF verisi mevcut olduğu için skor dengelendi.")
     if is_social:
-        parts.append("Not: Sosyal medya/yeniden sıkıştırma izi algılandığı için ELA eşiği toleranslı tutuldu.")
+        parts.append("Not: Sosyal medya/yeniden sıkıştırma izi algılandığı için ELA eşiği toleranslı tutuldu ve AI dokusal sinyali güçlendirildi.")
     if detected_mode == "screenshot":
         parts.append("Not: Ekran görüntüleri orijinal kamera verilerini taşımadığı için keskin yazı kenarlarına karşı toleranslı eşik uygulandı.")
 
@@ -904,6 +935,8 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         parts.append("Görselde kes-yapıştır / montaj kaynaklı manipülasyon şüphesi tespit edildi.")
     elif has_edit_sw:
         parts.append(f"Belirgin montaj izi görülmese de {edit_sw_name} ile kaydedilmiş görünüyor; içeriği dikkatle kontrol edin.")
+    elif risk_level == "medium":
+        parts.append("Kesin manipülasyon bulunmadı ancak şüpheli sinyal var; dikkatli inceleyin.")
     else:
         parts.append("Görsel büyük olasılıkla orijinal görünüyor.")
 
@@ -912,6 +945,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     print(
         f"[DEBUG IMG] {filename} | mode={detected_mode} | orig={orig_w}x{orig_h} | "
+        f"ai_model_loaded={ai_model is not None} | "
         f"exif_cam={has_camera_exif} ({camera_info or '-'}) | sw={edit_sw_name or '-'} ({edit_sw_cat or '-'}) | "
         f"cm={copy_move_detected} ({copy_move_matches}) | regs={len(suspicious_regions)} | "
         f"social={is_social} | dl_ai={dl_ai_score:.4f} (logit={ai_logit:.2f}) fft={fft_score:.2f} "
@@ -959,14 +993,12 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 # 3. PDF İÇ YAPI VE BELGE SAHTECİLİĞİ ANALİZİ (SAF PYTHON)
 # ---------------------------------------------------------
 PDF_SOFTWARE_SIGNATURES: list[tuple[str, str, str]] = [
-    # Önce okuyucular ve özel varyantlar (yanlış alarm önlemek için)
     ("adobe acrobat reader", "Adobe Acrobat Reader", "pdf_reader"),
     ("acrobat reader", "Adobe Acrobat Reader", "pdf_reader"),
     ("foxit pdf reader", "Foxit PDF Reader", "pdf_reader"),
     ("foxit reader", "Foxit Reader", "pdf_reader"),
     ("adobe photoshop lightroom", "Adobe Lightroom", "color"),
     ("lightroom", "Adobe Lightroom", "color"),
-    # Tasarım ve görsel düzenleme yazılımları (dekont/fatura/resmî belgede yüksek risk)
     ("canva", "Canva", "design_editor"),
     ("adobe photoshop", "Adobe Photoshop", "design_editor"),
     ("photoshop", "Adobe Photoshop", "design_editor"),
@@ -981,7 +1013,6 @@ PDF_SOFTWARE_SIGNATURES: list[tuple[str, str, str]] = [
     ("affinity", "Affinity", "design_editor"),
     ("pixlr", "Pixlr", "design_editor"),
     ("fotor", "Fotor", "design_editor"),
-    # PDF düzenleme / birleştirme / değiştirme araçları
     ("ilovepdf", "iLovePDF", "pdf_editor"),
     ("sejda", "Sejda PDF", "pdf_editor"),
     ("smallpdf", "Smallpdf", "pdf_editor"),
@@ -1000,7 +1031,6 @@ PDF_SOFTWARE_SIGNATURES: list[tuple[str, str, str]] = [
     ("wondershare", "Wondershare PDFelement", "pdf_editor"),
     ("pdfsam", "PDFsam", "pdf_editor"),
     ("adobe acrobat", "Adobe Acrobat", "pdf_editor"),
-    # Ofis yazılımları (sözleşme/CV için normal, resmî banka dekontunda dikkat)
     ("microsoft word", "Microsoft Word", "office"),
     ("microsoft excel", "Microsoft Excel", "office"),
     ("microsoft® word", "Microsoft Word", "office"),
@@ -1010,7 +1040,6 @@ PDF_SOFTWARE_SIGNATURES: list[tuple[str, str, str]] = [
     ("wps writer", "WPS Office", "office"),
     ("google docs", "Google Docs", "office"),
     ("apple pages", "Apple Pages", "office"),
-    # Tarayıcı / işletim sistemi PDF yazdırma (orijinal imza/geçmiş silinebilir)
     ("microsoft: print to pdf", "Microsoft Print to PDF", "print_or_browser"),
     ("print to pdf", "Print to PDF", "print_or_browser"),
     ("quartz pdfcontext", "Apple PDFContext", "print_or_browser"),
@@ -1038,7 +1067,7 @@ def _parse_pdf_literal(data: bytes, open_idx: int, max_len: int = 4096) -> bytes
     out = bytearray()
     while i < n and depth > 0 and len(out) < max_len:
         b = data[i]
-        if b == 0x5C:  # '\'
+        if b == 0x5C:
             i += 1
             if i >= n:
                 break
@@ -1067,11 +1096,11 @@ def _parse_pdf_literal(data: bytes, open_idx: int, max_len: int = 4096) -> bytes
             else:
                 out.append(nb)
             i += 1
-        elif b == 0x28:  # '('
+        elif b == 0x28:
             depth += 1
             out.append(b)
             i += 1
-        elif b == 0x29:  # ')'
+        elif b == 0x29:
             depth -= 1
             if depth > 0:
                 out.append(b)
@@ -1134,9 +1163,9 @@ def _extract_pdf_key_values(
                 j += 1
             if j >= n:
                 continue
-            if src[j] == 0x28:  # '('
+            if src[j] == 0x28:
                 _add(_decode_pdf_bytes_to_str(_parse_pdf_literal(src, j)))
-            elif src[j] == 0x3C and (j + 1 >= n or src[j + 1] != 0x3C):  # '<' (not '<<')
+            elif src[j] == 0x3C and (j + 1 >= n or src[j + 1] != 0x3C):
                 _add(_decode_pdf_bytes_to_str(_parse_pdf_hex(src, j)))
             else:
                 ref_m = re.match(rb"(\d+)\s+\d+\s+R\b", src[j : j + 24])
@@ -1184,7 +1213,6 @@ def _parse_pdf_date(date_str: str):
         s,
     )
     if not m:
-        # ISO 8601 (XMP)
         iso = s.replace("Z", "+00:00")
         try:
             dt = datetime.fromisoformat(iso)
@@ -1335,7 +1363,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     is_linearized = bool(re.search(rb"/Linearized\s+\d", raw_bytes[:4096]))
     is_encrypted = bool(re.search(rb"/Encrypt(?:\s+\d+\s+\d+\s+R|\s*<<)", raw_bytes))
 
-    # Revizyon (sonradan eklenen katman) sayısı
     eof_count = len(re.findall(rb"(?:^|[\r\n])%%EOF(?:\s|$)", raw_bytes))
     startxref_count = len(re.findall(rb"(?:^|[\r\n])startxref\s+\d+", raw_bytes))
     if eof_count > 0 and startxref_count > 0:
@@ -1344,7 +1371,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
         raw_revisions = max(1, eof_count, startxref_count)
     logical_revisions = max(1, raw_revisions - 1) if (is_linearized and raw_revisions >= 2) else raw_revisions
 
-    # Dolaylı nesne indeksleri (en güncel / önceki değerleri çözebilmek için)
     obj_offsets: dict[bytes, list[int]] = {}
     for m in re.finditer(rb"(?:^|[\r\n])\s*(\d+)\s+\d+\s+obj\b", raw_bytes):
         obj_num = m.group(1)
@@ -1354,7 +1380,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     dec_streams = [] if is_encrypted else _decompress_pdf_streams(raw_bytes)
     sources = [raw_bytes] + dec_streams
 
-    # Sayfa sayısı
     page_counts = []
     for src in sources:
         for m in re.finditer(rb"/Type\s*/Pages(?![A-Za-z])[^<]{0,250}?/Count\s+(\d+)", src):
@@ -1371,7 +1396,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
         page_hits = sum(len(re.findall(rb"/Type\s*/Page(?![sA-Za-z])", src)) for src in sources)
         page_count = max(1, page_hits)
 
-    # Info sözlüğü verileri (tüm revizyonlardan toplanır)
     all_creators = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Creator")
     all_producers = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Producer")
     all_authors = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Author")
@@ -1379,7 +1403,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     all_create_dates = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"CreationDate")
     all_mod_dates = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"ModDate")
 
-    # XMP metadata taraması
     xmp_blocks: list[str] = []
     for src in sources:
         for xm in re.finditer(rb"<x:xmpmeta\b.*?</x:xmpmeta>", src, re.IGNORECASE | re.DOTALL):
@@ -1400,7 +1423,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     xmp_creator_tool = xmp_creators[-1] if xmp_creators else ""
     xmp_producer = xmp_producers[-1] if xmp_producers else ""
 
-    # Tarihler (ilk oluşturma vs son değiştirme)
     create_raw = all_create_dates[0] if all_create_dates else (xmp_create_dates[0] if xmp_create_dates else "")
     mod_raw = all_mod_dates[-1] if all_mod_dates else (xmp_mod_dates[-1] if xmp_mod_dates else "")
     create_dt = _parse_pdf_date(create_raw)
@@ -1426,7 +1448,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
             if cmp_val > now_utc + timedelta(days=1):
                 date_anomaly = True
 
-    # Dijital imza kontrolü (ByteRange bütünlüğü)
     sig_hits = sum(len(re.findall(rb"/Type\s*/Sig(?![A-Za-z])", src)) for src in sources)
     subfilter_hits = sum(
         len(re.findall(rb"/SubFilter\s*/(?:adbe\.pkcs7\.|ETSI\.CAdES\.|ETSI\.RFC3161|adbe\.x509\.)", src))
@@ -1456,7 +1477,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     signer_names = _extract_pdf_key_values(sources, obj_offsets, raw_bytes, b"Name")[:3] if has_digital_signature else []
     unexplained_revisions = max(0, logical_revisions - 1 - signature_count)
 
-    # Riskli aktif öğeler ve açıklama/kutu eklemeleri
     has_javascript = any(re.search(rb"/(?:JavaScript|JS)(?![A-Za-z])", src) for src in sources)
     has_embedded_files = any(re.search(rb"/EmbeddedFile(?![A-Za-z])", src) for src in sources)
     annot_types_found: set[str] = set()
@@ -1466,14 +1486,12 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
                 annot_types_found.add(atype.decode("ascii"))
     has_annotations = bool(annot_types_found)
 
-    # Görüntü vs metin kontrolü
     image_count = len(re.findall(rb"/Subtype\s*/Image(?![A-Za-z])", raw_bytes))
     has_fonts = any(re.search(rb"/(?:Font|BaseFont)(?![A-Za-z])", src) for src in sources)
     has_text_blocks = any(re.search(rb"(?:^|[\r\n])BT(?:[\r\n\s]|$)", src) for src in dec_streams)
     has_selectable_text = has_fonts or has_text_blocks
     is_image_only_pdf = (not is_encrypted) and (image_count >= 1) and (not has_selectable_text)
 
-    # Yazılım sınıflandırması & üretici uyuşmazlığı
     software_findings: list[dict] = []
     seen_sw: set[tuple[str, str]] = set()
 
@@ -1499,11 +1517,9 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     }
     has_producer_mismatch = len(producer_families) >= 2
 
-    # Yapay zekâ meta veri taraması (PDF + XMP + gömülü JPEG'ler)
     pdf_meta_bytes = "\n".join(all_creators + all_producers + xmp_creators + xmp_producers + xmp_history_tools + [xmp_combined[:60_000]]).lower().encode("utf-8", errors="ignore")
     has_ai_meta, meta_reason = check_ai_metadata_signature(pdf_meta_bytes, None)
 
-    # Gömülü JPEG'leri tara (taranmış / düzenlenip PDF'e sarılmış sahte dekontlar için)
     embedded_jpegs = [] if is_encrypted else _extract_embedded_jpegs(raw_bytes, max_count=5)
     embedded_jpeg_software: list[str] = []
     embedded_img_result = None
@@ -1532,7 +1548,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
 
     del dec_streams
 
-    # PDF yalnızca görselden oluşuyorsa (ekran görüntüsü/tarama PDF), en büyük JPEG üzerinde görsel analiz çalıştır
     if is_image_only_pdf and largest_jpeg is not None:
         try:
             with Image.open(io.BytesIO(largest_jpeg)) as test_img:
@@ -1544,7 +1559,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
         except Exception as exc:
             print(f"[DEBUG PDF] Gömülü JPEG görsel analizi atlandı: {exc}")
 
-    # Risk puanlama ve anlaşılır gerekçeler
     risk_points = 0
     risk_reasons: list[str] = []
     positive_signals: list[str] = []
@@ -1621,7 +1635,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
             "Belge seçilebilir metin içermiyor; tamamen resim (tarama veya ekran görüntüsü) olarak kaydedilmiş."
         )
 
-    # Olumlu ve bilgilendirici notlar
     if has_digital_signature and sig_covers_whole_file is True:
         positive_signals.append(
             "Belgede dosyanın tamamını kapsayan bir dijital imza alanı bulundu (sertifika doğrulaması uygulama içinde yapılmaz; Adobe Acrobat veya resmî kurum doğrulamasını kullanın)."
@@ -1645,7 +1658,6 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
     if is_linearized:
         info_notes.append("Belge hızlı web görüntüleme (Linearized) biçiminde kaydedilmiş; bu tek başına müdahale göstergesi değildir.")
 
-    # Gömülü görsel analizinden gelen riskleri birleştir
     if embedded_img_result is not None:
         if embedded_img_result.get("is_manipulated"):
             risk_points += 2
@@ -1783,7 +1795,7 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
 def health_check():
     return {
         "status": "ok",
-        "version": "3.9",
+        "version": "4.0",
         "ela_model": True,
         "ai_model": ai_model is not None,
         "hybrid_detection": True,
