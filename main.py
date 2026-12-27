@@ -41,7 +41,7 @@ def get_peak_ram_mb() -> float:
         return -1.0
 
 
-app = FastAPI(title="TracaLens API v4.1 (Camera FP Fix + Calibrated AI + PDF Inspection)")
+app = FastAPI(title="TracaLens API v4.2 (Balanced Camera + AI Detection + PDF Inspection)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -797,7 +797,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             or (ela_score >= 0.88 and not has_camera_exif and not is_high_res_camera_like)
         )
 
-    # --- Birleşik AI Skoru (Gerçek kamera yanlış alarmına karşı çift kilit) ---
+    # --- Birleşik AI Skoru (Kamera korumalı + Sosyal/Telegram AI yüksek oranda yakalanır) ---
     if has_ai_meta:
         ai_score = max(0.95, dl_ai_score)
         is_ai_fake = True
@@ -806,12 +806,11 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             ai_score = dl_ai_score
         else:
             if is_social and not has_camera_exif:
-                blended = (0.55 * dl_ai_score) + (0.45 * fft_score)
+                blended = (0.62 * dl_ai_score) + (0.38 * fft_score)
             else:
-                blended = (0.65 * dl_ai_score) + (0.35 * fft_score)
-            ai_score = max(dl_ai_score, blended) if (dl_ai_score >= 0.85 and fft_score >= 0.45) else blended
+                blended = (0.68 * dl_ai_score) + (0.32 * fft_score)
+            ai_score = max(dl_ai_score, blended) if (dl_ai_score >= 0.72 and fft_score >= 0.30) else blended
 
-        # Kamera EXIF veya yüksek çözünürlüklü ham kamera boyutunda yanlış alarmı bastır
         if has_camera_exif:
             if dl_ai_score < 0.90:
                 ai_score *= 0.45
@@ -820,13 +819,14 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
             ai_score *= 0.55
             ai_threshold = 0.82
         else:
-            ai_threshold = 0.68 if is_social else 0.82
+            ai_threshold = 0.52 if is_social else 0.68
 
         ai_score = float(np.clip(ai_score, 0.0, 1.0))
-        is_ai_fake = ai_score >= ai_threshold
+        strong_dl_ai = (not has_camera_exif) and (dl_ai_score >= 0.72 and fft_score >= 0.35)
+        is_ai_fake = (ai_score >= ai_threshold) or strong_dl_ai
     else:
         ai_score = 0.0 if detected_mode == "document" else fft_score * (0.55 if has_camera_exif else 1.0)
-        ai_threshold = 0.88 if has_camera_exif else 0.72
+        ai_threshold = 0.88 if has_camera_exif else 0.65
         is_ai_fake = ai_score >= ai_threshold
 
     # --- Genel Karar, Risk Seviyesi ve Gerekçeler ---
@@ -854,7 +854,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
 
     if is_manipulated:
         risk_level = "high"
-    elif has_edit_sw or spatial["has_local_hotspot"] or (ai_score >= 0.50 and not has_camera_exif and not is_high_res_camera_like):
+    elif has_edit_sw or spatial["has_local_hotspot"] or (ai_score >= 0.35 and not has_camera_exif and not is_high_res_camera_like):
         risk_level = "medium"
     else:
         risk_level = "low"
@@ -876,7 +876,7 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         confidence = float(np.clip(min(raw_conf, max_safe_conf), 0.50, 0.95))
 
     if not is_manipulated and risk_level == "low":
-        if (not has_camera_exif) and (not is_high_res_camera_like) and (fft_score >= 0.65 or ai_score >= 0.45):
+        if (not has_camera_exif) and (not is_high_res_camera_like) and (fft_score >= 0.65 or ai_score >= 0.35):
             risk_level = "medium"
             if "Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin." not in risk_reasons:
                 risk_reasons.append("Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin.")
@@ -1784,7 +1784,7 @@ def run_pdf_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "docu
 def health_check():
     return {
         "status": "ok",
-        "version": "4.1",
+        "version": "4.2",
         "ela_model": True,
         "ai_model": ai_model is not None,
         "hybrid_detection": True,
