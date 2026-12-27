@@ -149,7 +149,7 @@ def extract_metadata_bytes(raw_bytes: bytes) -> bytes:
             if marker == 0xFF:
                 i += 1
                 continue
-            if marker in (0xD9, 0xDA):  # EOI veya SOS
+            if marker in (0xD9, 0xDA):
                 break
             if marker == 0x01 or (0xD0 <= marker <= 0xD7):
                 i += 2
@@ -693,7 +693,6 @@ def compute_fft_ai_score(image: Image.Image) -> float:
     noise_std = float(np.std(gray - blur))
     del f, fshift, magnitude, blur, gray
 
-    # Yumuşak / sürekli puanlama (sıfırda takılmayı azaltır)
     ratio_score = float(np.clip((0.64 - ratio) / 0.16, 0.0, 1.0)) * 0.35
     lap_score = float(np.clip((260.0 - lap_var) / 180.0, 0.0, 1.0)) * 0.25
     noise_score = float(np.clip((5.2 - noise_std) / 3.0, 0.0, 1.0)) * 0.40
@@ -816,13 +815,12 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         is_ela_fake = (ela_score >= ela_threshold) and spatial["has_local_hotspot"]
     else:
         ela_threshold = 0.80 if is_social else 0.76
-        # Yerel bir montaj odağı (hotspot) yoksa yüksek kamera HDR ELA'sını tek başına manipülasyon sayma
         is_ela_fake = (
             (ela_score >= ela_threshold and spatial["has_local_hotspot"])
             or (ela_score >= 0.88 and not has_camera_exif)
         )
 
-    # --- Birleşik AI Skoru (Telegram / sıkıştırılmış AI görselleri için dengelendi) ---
+    # --- Birleşik AI Skoru (Kamera EXIF yanlış alarmını azaltmak için kalibre edildi) ---
     if has_ai_meta:
         ai_score = max(0.95, dl_ai_score)
         is_ai_fake = True
@@ -830,22 +828,25 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         if detected_mode == "document" and dl_ai_score < 0.50:
             ai_score = dl_ai_score
         else:
-            # Sıkıştırılmış görselde DL düşse bile FFT sinyali skoru tamamen sıfıra gömmez
             if is_social and not has_camera_exif:
                 blended = (0.55 * dl_ai_score) + (0.45 * fft_score)
             else:
                 blended = (0.68 * dl_ai_score) + (0.32 * fft_score)
             ai_score = max(dl_ai_score, blended) if dl_ai_score >= 0.70 else blended
 
-        if has_camera_exif and dl_ai_score < 0.40:
-            ai_score *= 0.65
+        if has_camera_exif:
+            if dl_ai_score < 0.85:
+                ai_score *= 0.55
+            ai_threshold = 0.84
+        else:
+            ai_threshold = 0.62 if is_social else 0.70
 
         ai_score = float(np.clip(ai_score, 0.0, 1.0))
-        ai_threshold = 0.58 if (is_social and not has_camera_exif) else 0.65
         is_ai_fake = ai_score >= ai_threshold
     else:
-        ai_score = 0.0 if detected_mode == "document" else fft_score * (0.65 if has_camera_exif else 1.0)
-        is_ai_fake = ai_score >= 0.65
+        ai_score = 0.0 if detected_mode == "document" else fft_score * (0.55 if has_camera_exif else 1.0)
+        ai_threshold = 0.84 if has_camera_exif else 0.68
+        is_ai_fake = ai_score >= ai_threshold
 
     # --- Genel Karar, Risk Seviyesi ve Gerekçeler ---
     doc_editor_flag = (detected_mode == "document") and has_edit_sw and (edit_sw_cat == "editor")
@@ -889,7 +890,15 @@ def run_analysis_pipeline(raw_bytes: bytes, filename: str, mode: str = "auto") -
         )
     else:
         fake_risk = (0.55 * ela_score) + (0.45 * ai_score)
-        confidence = float(np.clip(1.0 - (fake_risk * 0.65), 0.55, 0.98))
+        raw_conf = 1.0 - (fake_risk * 0.65)
+        max_safe_conf = 0.92 if has_camera_exif else (0.72 if is_social else 0.80)
+        confidence = float(np.clip(min(raw_conf, max_safe_conf), 0.50, 0.95))
+
+    if not is_manipulated and risk_level == "low":
+        if (not has_camera_exif) and (fft_score >= 0.65 or ai_score >= 0.42):
+            risk_level = "medium"
+            if "Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin." not in risk_reasons:
+                risk_reasons.append("Şüpheli doku/frekans sinyali; kaynak doğrulanmadan güvenmeyin.")
 
     suspicious_regions = (copy_move_regions + ela_regions)[:6]
 
